@@ -5,7 +5,7 @@ Loads out/sdw.bin (fw/sdw/sdw.c) into DRAM, passes a parameter block, runs it wi
 `sunxi-fel exe` and reads back the status block. The payload initialises the SD controller
 SMHC0 + the card (the service microSD inside the device) and reads/writes 512-byte blocks.
 
-sunxi-fel is taken from $SUNXI_FEL, else <fw>/../sunxi-fel.exe, else <fw>/../sunxi-fel.
+sunxi-fel is taken from --fel, $SUNXI_FEL, else <fw>/../sunxi-fel(.exe), else next to this file / in the current directory.
 Only these sunxi-fel commands are used: write, read, exe, fill.
 
     sdw.py load                      upload out/sdw.bin to 0x80100000 (and verify)
@@ -17,6 +17,10 @@ Only these sunxi-fel commands are used: write, read, exe, fill.
     sdw.py install-spl IMAGE         = write-boot0 for out/spl.sunxi (the SD-boot SPL), with backup + verify
     sdw.py install-app IMAGE         write out/m3.app (header + payload) at LBA 64, verify by read-back
     sdw.py info-app [--verify]       read the app header at LBA 64 and decode it (--verify: also the payload CRC)
+    sdw.py stage-a [--stage-a FILE]  Stage A (DRAM + 408 MHz) over FEL, same as `dbg.py stage-a`, so this file + sunxi-fel is all that is needed
+    sdw.py install-layout [--check]  put the file-based boot layout on a card that already holds photos: loader at LBA 64, raw OS copy at
+                                     LBA 256, SPL at LBA 16 (last), boot-attempt record at LBA 2047 cleared; refuses unless partition 1
+                                     starts at LBA >= 2048 and nothing overlaps LBA 16..2047; LBA 0..2047 are backed up first
 
 Run Stage A first (fw/dbg/dbg.py stage-a). Every sunxi-fel command is echoed.
 """
@@ -53,7 +57,24 @@ CHUNK_BLOCKS = 256
 STAMP = 0x5F0A6C39
 APP_LBA = 64
 sys.path.insert(0, os.path.join(FW_DIR, "spl"))
-import mkapp                                                       # noqa: E402  (header format, CRC rule)
+try:
+    import mkapp                                                   # noqa: E402  (header format, CRC rule)
+except ImportError:                                                # sdw.py copied alone (Windows kit): the same rules, built in
+    import types
+    import zlib as _zlib
+
+    def _hdr_crc(h):
+        return _zlib.crc32(h[0x20:0x40], _zlib.crc32(h[0x00:0x1C], 0)) & 0xFFFFFFFF
+
+    def _decode_header(h):
+        if len(h) < 0x40 or h[0:8] != b"ET15APP1":
+            raise ValueError("no ET15APP1 magic")
+        ver, load, entry, n, crc, hcrc = struct.unpack_from("<IIIIII", h, 8)
+        return dict(version=ver, load=load, entry=entry, length=n, crc=crc, hdr_crc=hcrc,
+                    build=h[0x20:0x40].split(b"\0")[0].decode("ascii", "replace"), hdr_crc_ok=(hcrc == _hdr_crc(h) and ver == 1))
+
+    mkapp = types.SimpleNamespace(decode_header=_decode_header, APP_HOST_MAX_BLOCKS=1975, APP_MAX_BLOCKS=1983,
+                                  LOAD_MIN=0x80010000, LOAD_MAX=0x81800000)
 
 
 def find_fel(cli=None):
@@ -62,11 +83,13 @@ def find_fel(cli=None):
         cands.append(cli)
     if os.environ.get("SUNXI_FEL"):
         cands.append(os.environ["SUNXI_FEL"])
-    cands += [os.path.join(FW_DIR, "..", "sunxi-fel.exe"), os.path.join(FW_DIR, "..", "sunxi-fel")]
+    cands += [os.path.join(FW_DIR, "..", "sunxi-fel.exe"), os.path.join(FW_DIR, "..", "sunxi-fel"),
+              os.path.join(HERE, "sunxi-fel.exe"), os.path.join(HERE, "sunxi-fel"),                    # a kit folder (tools/mkkit.py)
+              os.path.join(os.getcwd(), "sunxi-fel.exe"), os.path.join(os.getcwd(), "sunxi-fel")]
     for c in cands:
         if os.path.exists(c):
             return c
-    return cands[0] if cli or os.environ.get("SUNXI_FEL") else cands[-1]
+    return cands[0] if cli or os.environ.get("SUNXI_FEL") else cands[2]
 
 
 class Fel:
@@ -278,8 +301,8 @@ def cmd_restore_boot0(wr, a):
     return 0
 
 
-def check_app_image(img):
-    """-> header dict, or raises ValueError (same rules as the SPL)"""
+def check_app_image(img, max_payload_blocks=None, load_addr=None):
+    """-> header dict, or raises ValueError (same rules as the SPL); optional: payload block limit and the exact load address"""
     if len(img) < 1024 or len(img) % 512:
         raise ValueError("image is %d bytes: must be a multiple of 512 (header + payload)" % len(img))
     d = mkapp.decode_header(img[:512])
@@ -289,7 +312,11 @@ def check_app_image(img):
     blocks = (n + 511) // 512
     if len(img) != 512 + blocks * 512:
         raise ValueError("file size %d does not match payload length %d" % (len(img), n))
-    if blocks > mkapp.APP_HOST_MAX_BLOCKS:
+    if max_payload_blocks is not None and blocks > max_payload_blocks:
+        raise ValueError("payload of %d blocks does not fit its area (%d blocks)" % (blocks, max_payload_blocks))
+    if load_addr is not None and d["load"] != load_addr:
+        raise ValueError("load address 0x%08x, expected 0x%08x (wrong image for this slot)" % (d["load"], load_addr))
+    if max_payload_blocks is None and blocks > mkapp.APP_HOST_MAX_BLOCKS:
         raise ValueError("payload of %d blocks does not fit LBA 65..2039 (%d blocks; 2040.. reserved for settings)" % (blocks, mkapp.APP_HOST_MAX_BLOCKS))
     ld = d["load"]
     if ld & 3 or ld < mkapp.LOAD_MIN or ld + n > mkapp.LOAD_MAX or d["entry"] & 3 or not ld <= d["entry"] < ld + n:
@@ -346,6 +373,179 @@ def cmd_info_app(wr, a):
     return 0 if d["hdr_crc_ok"] else 1
 
 
+# ============================================================ file-based boot layout (loader + raw OS copy + SPL)
+LOADER_LBA, OS_LBA, RECORD_LBA = 64, 256, 2047
+LOADER_MAX_BLOCKS = OS_LBA - LOADER_LBA                     # 192
+OS_MAX_BLOCKS = 1024 - OS_LBA                               # header + payload up to LBA 1023: the first-boot expand parks a newer OS.BIN from LBA 1024 (R4)
+LOADER_LOAD, OS_LOAD = 0x80010000, 0x80080000
+
+
+def parse_mbr(b):
+    """-> (valid, [(index, status, type, start, size), ...] for the non-empty entries)"""
+    if len(b) < 512 or b[510] != 0x55 or b[511] != 0xAA:
+        return False, []
+    out = []
+    for i in range(4):
+        e = b[0x1BE + 16 * i:0x1BE + 16 * i + 16]
+        st, typ, start, size = e[0], e[4], struct.unpack_from("<I", e, 8)[0], struct.unpack_from("<I", e, 12)[0]
+        if typ:
+            out.append((i + 1, st, typ, start, size))
+    return True, out
+
+
+def check_mbr(b):
+    """-> list of reasons to refuse (empty = the raw area LBA 16..2047 is free of partitions)"""
+    ok, parts = parse_mbr(b)
+    bad = []
+    if not ok:
+        return ["no MBR signature 0x55AA at LBA 0 (a card without a partition table: the file system would start at LBA 0)"]
+    if not parts:
+        return ["the MBR has no partition"]
+    if parts[0][0] != 1:
+        bad.append("partition 1 is empty (the OS and the USB disk use partition 1)")
+    for (i, st, typ, start, size) in parts:
+        if typ == 0xEE:
+            bad.append("partition %d is a GPT protective entry: GPT tables live in LBA 1..33, the SPL would destroy them" % i)
+        if start < 2048:
+            bad.append("partition %d (type 0x%02X) starts at LBA %d (< 2048): it overlaps the boot area LBA 16..2047" % (i, typ, start))
+    return bad
+
+
+def locate(path, name):
+    """the given path, else next to sdw.py, else in the current directory (a kit copied to a Windows folder)"""
+    for c in (path, os.path.join(HERE, name), os.path.join(os.getcwd(), name)):
+        if c and os.path.exists(c):
+            return c
+    return path
+
+
+def build_rev(d):
+    w = d["build"].split()
+    return w[1] if len(w) > 1 else "?"
+
+
+def describe_boot_area(first_2048):
+    """what the card holds in the boot area now (information only)"""
+    out = []
+    b0 = first_2048[16 * 512:16 * 512 + 16]
+    out.append("LBA 16 : %s" % ("eGON.BT0 boot0 image" if b0[4:12] == b"eGON.BT0" else ("empty" if not any(first_2048[16 * 512:17 * 512]) else "something else")))
+    h = first_2048[64 * 512:64 * 512 + 64]
+    try:
+        d = mkapp.decode_header(h)
+        out.append("LBA 64 : ET15 image '%s' (load 0x%08x, %d bytes)" % (d["build"], d["load"], d["length"]))
+    except ValueError:
+        out.append("LBA 64 : %s" % ("empty" if not any(first_2048[64 * 512:65 * 512]) else "no ET15APP1 image"))
+    out.append("LBA 256: %s" % ("empty" if not any(first_2048[256 * 512:257 * 512]) else "data (will be overwritten by the raw OS copy)"))
+    for lba, nm in ((2040, "palette cache"), (2044, "settings A"), (2046, "settings B"), (2047, "boot record")):
+        blk = first_2048[lba * 512:(lba + 1) * 512]
+        out.append("LBA %d: %s" % (lba, "empty" if not any(blk) else "%s (kept)" % nm if lba != 2047 else "boot record (will be cleared)"))
+    return out
+
+
+def cmd_install_layout(wr, a):
+    spl_p, ld_p, os_p = locate(a.spl, "spl.sunxi"), locate(a.loader, "loader.app"), locate(a.os, "m3.app")
+    # 1. the card's partition table: read and print it, refuse before anything is written
+    mbr = wr.read_blocks(0, 1)
+    if wr.fel.dry:
+        print("(dry run: the MBR is not read)")
+    else:
+        ok, parts = parse_mbr(mbr)
+        print("MBR (LBA 0): %s" % ("signature 0x55AA ok" if ok else "NO SIGNATURE"))
+        for (i, st, typ, start, size) in parts:
+            print("  partition %d: status 0x%02X type 0x%02X start LBA %d size %d blocks (%.1f MiB)" % (i, st, typ, start, size, size / 2048.0))
+        bad = check_mbr(mbr)
+        if bad:
+            print("REFUSED - nothing was written:")
+            for r in bad:
+                print("  - " + r)
+            return 2
+        print("OK: partition 1 starts at LBA %d (>= 2048), nothing overlaps LBA 16..2047" % parts[0][3])
+    # 2. the three images (all must come from one build)
+    try:
+        spl = open(spl_p, "rb").read()
+        loader = open(ld_p, "rb").read()
+        osimg = open(os_p, "rb").read()
+    except OSError as e:
+        print("REFUSED: %s" % e)
+        return 2
+    bad = check_boot0(spl)
+    if bad:
+        print("REFUSED: %s: %s" % (spl_p, bad))
+        return 2
+    try:
+        dl = check_app_image(loader, LOADER_MAX_BLOCKS - 1, LOADER_LOAD)
+        do = check_app_image(osimg, OS_MAX_BLOCKS - 1, OS_LOAD)
+    except ValueError as e:
+        print("REFUSED: %s" % e)
+        return 2
+    if build_rev(dl) != build_rev(do) and not a.allow_mixed_builds:
+        print("REFUSED: loader '%s' and OS '%s' are from different builds (rebuild with `make`, or --allow-mixed-builds)" % (dl["build"], do["build"]))
+        return 2
+    import hashlib
+    for nm, p, img in (("SPL   ", spl_p, spl), ("loader", ld_p, loader), ("OS    ", os_p, osimg)):
+        print("  %s %s  %d bytes  sha256 %s" % (nm, p, len(img), hashlib.sha256(img).hexdigest()[:16]))
+    print("  loader build '%s', OS build '%s'" % (dl["build"], do["build"]))
+    if a.check:
+        print("--check: nothing was written")
+        return 0
+    # 3. back up LBA 0..2047
+    old = wr.read_blocks(0, 2048)
+    for line in describe_boot_area(old):
+        print("  now " + line)
+    bk = wr.path("layout_backup_%s_lba0-2047.bin" % time.strftime("%Y%m%d_%H%M%S"))
+    with open(bk, "wb") as f:
+        f.write(old)
+    print("backup of LBA 0..2047 (1 MiB) saved: %s" % bk)
+    # 4. raw OS copy, loader, boot record, SPL last; each written and read back
+    print("writing the raw OS copy at LBA %d (%d blocks) ..." % (OS_LBA, len(osimg) // 512))
+    write_blocks_verified(wr, OS_LBA, osimg)
+    print("writing the loader at LBA %d (%d blocks) ..." % (LOADER_LBA, len(loader) // 512))
+    write_blocks_verified(wr, LOADER_LBA, loader)
+    print("clearing the boot-attempt record at LBA %d ..." % RECORD_LBA)
+    write_blocks_verified(wr, RECORD_LBA, bytes(512))
+    print("writing the SPL at LBA %d (last) ..." % BOOT0_LBA)
+    write_blocks_verified(wr, BOOT0_LBA, spl)
+    print("OK: file-based boot layout installed and verified (SPL, loader, raw OS copy). The FAT partition and your photos were not touched.")
+    print("    Backup of LBA 0..2047: %s (the old SPL / application can be written back from it with sdw.py write-boot0 / install-app after cutting the blocks out)" % bk)
+    print("    The raw copy boots by itself. To use OS.BIN updates later, copy m3.app as ET15C/OS.BIN onto the card (camera USB-disk mode or a card reader).")
+    return 0
+
+
+def cmd_stage_a(fel, a, session):
+    """Stage A over FEL (dbg.py stage-a, RUNBOOK step 2): DRAM + 408 MHz, result block at 0xA000"""
+    path = locate(a.stage_a, "dram_init.bin")
+    data = open(path, "rb").read()
+    os.makedirs(session, exist_ok=True)
+    fel.fill(0xA000, 0x40, 0xEE)
+    fel.write(0x8800, path)
+    rb = fel.read(0x8800, len(data), os.path.join(session, "stage_a_readback.bin"))
+    if not fel.dry:
+        if rb != data:
+            print("Stage A readback MISMATCH - not executing")
+            return 1
+        print("  STAGE_A_READBACK_OK")
+    fel.exe(0x8800)
+    if not fel.dry:
+        time.sleep(0.3)
+    res = fel.read(0xA000, 0x40, os.path.join(session, "stage_a_result.bin"))
+    if fel.dry:
+        return 0
+    w = struct.unpack("<16I", res)
+    print("  Stage A: magic=%08x status=%d size=%d MiB ddr=%d col=%d row=%d bw=%d verify=%d" % w[:8])
+    if w[0] != 0x4D415244 or w[1] != 1 or w[7] != 1:
+        print("Stage A FAILED - do not continue")
+        return 1
+    pat = os.path.join(session, "dram_pattern.bin")
+    with open(pat, "wb") as f:
+        f.write(bytes.fromhex("44332211"))
+    fel.write(0x80100000, pat)
+    if fel.read(0x80100000, 4, os.path.join(session, "dram_pattern_rb.bin")) != bytes.fromhex("44332211"):
+        print("DRAM write/read check failed")
+        return 1
+    print("  DRAM OK")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fel", help="path of sunxi-fel (else $SUNXI_FEL, ../sunxi-fel.exe, ../sunxi-fel)")
@@ -370,11 +570,22 @@ def main(argv=None):
     sp.add_argument("image")
     sp = sub.add_parser("info-app")
     sp.add_argument("--verify", action="store_true")
+    sp = sub.add_parser("stage-a")
+    sp.add_argument("--stage-a", default=os.path.join(FW_DIR, "out", "dram_init.bin"))
+    sp = sub.add_parser("install-layout")
+    sp.add_argument("--spl", default=os.path.join(FW_DIR, "out", "spl.sunxi"))
+    sp.add_argument("--loader", default=os.path.join(FW_DIR, "out", "loader.app"))
+    sp.add_argument("--os", default=os.path.join(FW_DIR, "out", "m3.app"))
+    sp.add_argument("--check", action="store_true", help="read the partition table and check the images, write nothing")
+    sp.add_argument("--allow-mixed-builds", action="store_true")
     a = ap.parse_args(argv)
 
     fel = Fel(find_fel(a.fel), a.dry_run)
     wr = Writer(fel, a.session, a.verbose)
     try:
+        if a.cmd == "stage-a":
+            return cmd_stage_a(fel, a, a.session)
+        a.bin = locate(a.bin, "sdw.bin")
         if a.cmd == "load":
             wr.load(a.bin)
             return 0
@@ -401,6 +612,8 @@ def main(argv=None):
             return cmd_install_app(wr, a)
         if a.cmd == "info-app":
             return cmd_info_app(wr, a)
+        if a.cmd == "install-layout":
+            return cmd_install_layout(wr, a)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         print("ERROR: %s" % e)
         return 1

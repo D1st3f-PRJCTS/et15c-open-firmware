@@ -23,7 +23,8 @@ struct settings {
 	uint32_t next_photo;       /* hint for the next file number (the card is always re-scanned) */
 	uint8_t volume;            /* 10..100 % (0 in old blocks = default 70) */
 	uint8_t usb_off;           /* 1 = the USB mass-storage mode is disabled (0 = enabled, also in old blocks) */
-	uint8_t reserved[22];
+	uint8_t photo_fmt;         /* 0 = radiometric JPEG (default, also in old blocks), 1 = stock-compatible BMP */
+	uint8_t reserved[21];
 };
 
 void settings_defaults(struct settings *s);

@@ -9,6 +9,27 @@ char *ui_put_s(char *d, const char *s)
 	return d;
 }
 
+char *ui_put_sn(char *d, uint32_t cap, const char *s)
+{
+	uint32_t n = 0;
+
+	if (!cap)
+		return d;
+	while (s[n] && n + 1u < cap)
+		n++;
+	if (s[n])                                                     /* cut: do not leave half of a multi-byte character */
+		while (n && ((uint8_t)s[n] & 0xC0u) == 0x80u)
+			n--;
+	{
+		uint32_t i;
+
+		for (i = 0; i < n; i++)
+			d[i] = s[i];
+	}
+	d[n] = '\0';
+	return d + n;
+}
+
 char *ui_put_dec(char *d, uint32_t v)
 {
 	char t[11];
@@ -41,6 +62,10 @@ char *ui_put_temp(char *d, int32_t t_x10, int fahrenheit)
 {
 	uint32_t a, w;
 
+	if (t_x10 < -20000)                                           /* corrupt metadata must not overflow the arithmetic / the buffers */
+		t_x10 = -20000;
+	if (t_x10 > 20000)
+		t_x10 = 20000;
 	if (fahrenheit)
 		t_x10 = (t_x10 * 9) / 5 + 320;                    /* tenths of a degree F */
 	if (t_x10 < 0) {
@@ -62,6 +87,10 @@ char *ui_put_t10(char *d, int32_t t_x10, int fahrenheit, int decimals)
 {
 	uint32_t a, w;
 
+	if (t_x10 < -20000)                                           /* corrupt metadata must not overflow the arithmetic / the buffers */
+		t_x10 = -20000;
+	if (t_x10 > 20000)
+		t_x10 = 20000;
 	if (fahrenheit)
 		t_x10 = (t_x10 * 9) / 5 + 320;
 	if (t_x10 < 0) {

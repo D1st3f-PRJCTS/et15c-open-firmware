@@ -13,6 +13,7 @@
 #include "clk.h"
 #include "timer.h"
 #include "wdt.h"
+#include "fault.h"
 #include "irq.h"
 #include "uart.h"
 #include "at32.h"
@@ -42,6 +43,7 @@ static struct {
 	uint32_t dirty_ms;
 	uint32_t video_paused_by_ui;
 	uint32_t time_req, time_seq, chime, lut_seq, lut_dirty_ms;
+	uint32_t boot_ok_done, low_since, alarm_seen_ms, charge_mode, loop_t0, healthy_done;
 	uint32_t usb_state, usb_t0, usb_last_try, usb_prev_chg, usb_nochg_ms, usb_stat_ms, usb_want, usb_hold_until;
 } A;
 
@@ -207,8 +209,15 @@ int app_save_photo(uint32_t *num)
 	struct shot_in in;
 	int r;
 
-	if (!store_present() || AS.usb_active || !cam_get_pub(&p))
+	if (!store_present() || AS.usb_active)
 		return -1;
+	if (AS.batt_crit)
+		return -3;                                           /* M1: the battery is about to give out - no write that could be cut short */
+	cam_video_pause(1);                                  /* first stop the capture, then take the published frame: its raw buffer is protected (cam.c pub_idx), so picture, metadata and plane are one frame */
+	if (!cam_get_pub(&p)) {
+		cam_video_pause(0);
+		return -1;
+	}
 	snd_play(SND_SHUTTER);                               /* plays by DMA while the file is written */
 	in.max_x10 = p.max_x10;
 	in.min_x10 = p.min_x10;
@@ -218,7 +227,10 @@ int app_save_photo(uint32_t *num)
 	in.units = g_set.units;
 	in.emissivity = g_set.emissivity;
 	in.comp_x10 = g_set.comp_x10;
-	if (!app_clock(in.dt)) {                              /* no clock: a monotonically increasing counter instead of a fake date */
+	in.fmt = g_set.photo_fmt;
+	in.distance_cm = g_set.distance_cm;
+	in.dt_ok = (uint8_t)app_clock(in.dt);
+	if (!in.dt_ok) {                              /* no clock: a monotonically increasing counter instead of a fake date */
 		uint32_t n = ++g_set.next_photo;
 
 		in.dt[3] = (uint8_t)(n >> 16);
@@ -228,7 +240,6 @@ int app_save_photo(uint32_t *num)
 		A.dirty_ms = now_ms();
 	}
 	in.plane = (const uint8_t *)(uintptr_t)(p.raw_addr + 0x1600u);
-	cam_video_pause(1);
 	r = store_photo_save(&in, num);
 	cam_video_pause(0);
 	return r;
@@ -382,9 +393,23 @@ static void usb_service(void)
 		} else {
 			A.usb_nochg_ms = 0u;
 		}
-		if ((A.usb_nochg_ms && (t - A.usb_nochg_ms) >= 2000u) || msc_ejected() || AS.usb_exit_req || g_set.usb_off) {
-			if (chg)
-				A.usb_hold_until = t + 600000u;                       /* the user left the session: no new offer until the cable is replugged */
+		if (chg && !g_set.usb_off && (msc_ejected() || AS.usb_exit_req) && !(A.usb_nochg_ms && (t - A.usb_nochg_ms) >= 2000u)) {
+			/* the user left the session / the host ejected the disk, the cable is still there: the controller stays connected as an
+			 * EMPTY reader (the PC keeps the device, shows "no medium"), the camera runs again and the menu entry "USB-диск" brings
+			 * the card back to the PC (media-change attention) */
+			msc_set_online(0);
+			msc_abort_data();                                     /* M3: nothing of a running WRITE(10) may land after the remount */
+			store_remount();
+			cam_video_pause(0);
+			AS.usb_active = 0u;
+			ui_usb_leave();
+			AS.usb_exit_req = 0u;
+			AS.usb_start_req = 0u;
+			AS.usb_offer = 0u;
+			AS.usb_host = 1u;
+			A.usb_nochg_ms = 0u;
+			A.usb_state = USB_HOST;
+		} else if ((A.usb_nochg_ms && (t - A.usb_nochg_ms) >= 2000u) || msc_ejected() || AS.usb_exit_req || g_set.usb_off) {
 			usb_leave();
 		} else if ((t - A.usb_stat_ms) >= 500u) {
 			const struct msc_stats *st = musb_stats();
@@ -396,6 +421,19 @@ static void usb_service(void)
 		break;
 	}
 	A.usb_prev_chg = chg;
+}
+
+/* E1: the loader counts a start as a possible crash until the OS says it is up: ~2 s of main loop, or an orderly power-off (the delay is a variable so the tests can change it) */
+volatile uint32_t app_boot_ok_ms = 2000u;
+
+volatile uint32_t app_healthy_ms = 300000u;             /* a session this long without a crash forgets earlier crash evidence (tests change it) */
+
+static void power_off(void)
+{
+	fault_run_mark(0);                                  /* R1: an orderly end - the loader must not read the next start as a crash */
+	if (!AS.usb_active)
+		(void)store_boot_ok(3);                         /* an orderly end is not a crash */
+	at32_power_off();                                   /* 0x21(00) x3 + WDT reset, never returns */
 }
 
 /* ------------------------------------------------------------------ services: sleep, auto-off, alarm */
@@ -411,27 +449,47 @@ static void services(void)
 		AS.sleeping = 1u;
 		lcd_set_brightness(0u);
 	}
-	if (off_s && (t - A.last_input_ms) >= off_s * 1000u) {
+	if (AS.alarm_on && !AS.alarm_muted)
+		A.alarm_seen_ms = t ? t : 1u;                        /* L5: an alarm that is sounding is activity: no auto power-off under it */
+	if (off_s && (t - A.last_input_ms) >= off_s * 1000u && (!A.alarm_seen_ms || (t - A.alarm_seen_ms) >= off_s * 1000u)) {
 		if (store_present() && AS.menu_dirty)
 			(void)store_settings_save(&g_set);
 		snd_play(SND_POWEROFF);
-		at32_power_off();                                    /* 0x21(00) x3 + WDT reset, never returns */
+		power_off();
 	}
 	/* live-screen changes (palette, range) are written 3 s after the last one so a battery pull loses nothing */
 	if (AS.menu_dirty && !AS.usb_active && (t - A.dirty_ms) >= 3000u) {
-		AS.menu_dirty = 0u;
-		if (store_present())
-			(void)store_settings_save(&g_set);
+		if (!store_present() || store_settings_save(&g_set) == 0)
+			AS.menu_dirty = 0u;
+		else
+			A.dirty_ms = t + 7000u;                              /* L3: a failed save is retried (10 s later), not forgotten */
 	}
 	if (cam.learn_seq != A.lut_seq) {                            /* a palette ramp was learned: cache it on the card (3 s later, never during a USB session) */
 		if (!A.lut_dirty_ms)
 			A.lut_dirty_ms = t ? t : 1u;
 		if (!AS.usb_active && (t - A.lut_dirty_ms) >= 3000u) {
-			A.lut_seq = cam.learn_seq;
-			A.lut_dirty_ms = 0u;
-			if (store_present())
-				(void)store_lut_save(cam.learned, cam.learn_mask);
+			if (!store_present() || store_lut_save(cam.learned, cam.learn_mask) == 0) {
+				A.lut_seq = cam.learn_seq;
+				A.lut_dirty_ms = 0u;
+			} else {
+				A.lut_dirty_ms = t + 7000u;                      /* L3: retried later */
+			}
 		}
+	}
+	/* M1: like the stock firmware - battery level <= 1 without a charger for 90 s: orderly power-off (settings saved, no write in flight) */
+	if (a->batt_valid && a->batt_level <= 1u && !a->batt_charging) {
+		if (!A.low_since)
+			A.low_since = t ? t : 1u;
+		AS.batt_crit = (t - A.low_since) >= 60000u;
+		if ((t - A.low_since) >= 90000u && !AS.usb_active) {
+			app_save_settings_now();
+			ui_power_off_screen();
+			snd_play(SND_POWEROFF);
+			power_off();
+		}
+	} else {
+		A.low_since = 0u;
+		AS.batt_crit = 0u;
 	}
 	if ((t - A.last_batt_ms) >= (A.usb_state != USB_OFF ? 1000u : 3000u)) {
 		at32_poll_battery();
@@ -470,15 +528,37 @@ static void services(void)
 }
 
 /* ------------------------------------------------------------------ idle hook while waiting (LCD init) and main */
+#define WDT_RUN_IDX 8u                                 /* 10 s: longer than every bounded blocking path (photo save, SD init, delete-all feeds itself) */
+
+static uint32_t prep_t0, prep_draw;
+
+static void bg_idle(void);
+
+/* the first-boot expand takes long on big cards: keep serving the AT32 / camera and redraw the plate with the seconds (E5) */
+static void expand_idle(void)
+{
+	uint32_t t = now_ms();
+
+	bg_idle();
+	if (t - prep_draw >= 500u) {
+		prep_draw = t;
+		ui_card_prep_screen((t - prep_t0) / 1000u);
+	}
+}
+
 static void bg_idle(void)
 {
+	wdt_feed();
 	at32_poll();
-	cam_service();
+	if (!A.charge_mode)
+		cam_service();                                  /* charge-only start: the module is not brought up */
 }
 
 void m1_main(void)
 {
 	wdt_disable();
+	fault_collect();                                    /* a crash of the previous run (DRAM block) -> debug screen */
+	fault_run_mark(0);                                  /* the loader has read the running marker; this session sets it again when its main loop starts */
 	clk_ensure_boot0_safe();
 	mmu_init_enable();
 	timer_init();
@@ -497,8 +577,54 @@ void m1_main(void)
 	fb_init();
 	ui_init();
 	at32_boot();
+	{                                                       /* M2: boot reason like the stock bootloader: button 0x1998 = start, 0 = off, anything else (charger / USB) = charge-only */
+		const struct at32_state *bs = at32_get_state();
+
+		if (bs->boot_reason_valid && bs->boot_reason == 0u)
+			at32_power_off();
+		if (bs->boot_reason_valid && bs->boot_reason != 0x1998u)
+			A.charge_mode = 1u;
+	}
 	lcd_set_idle_hook(bg_idle);
 	lcd_init(fb_therm_front_addr(), fb_ui_front_addr());
+	if (A.charge_mode) {
+		uint32_t t_start = now_ms(), t_draw = 0u, nocable = 0u;
+		const struct at32_state *cs = at32_get_state();
+
+		lcd_set_brightness(70u);
+		for (;;) {                                          /* no camera, no card: the charge screen until Power is held for 2 s */
+			uint32_t t = now_ms();
+
+			wdt_feed();
+			at32_poll();
+			if (t - A.last_batt_ms >= 3000u || !A.last_batt_ms) {
+				at32_poll_battery();
+				A.last_batt_ms = t ? t : 1u;
+			}
+			if (cs->power_off_requested) {                  /* the long press (2 s) = start the camera, like the stock charge screen */
+				at32_power_ignore(1, 0);                    /* the rest of this hold must not count as a power-off */
+				break;
+			}
+			if (cs->batt_valid && !cs->batt_charging) {   /* the cable went away: switch off (the AT32 cuts power) */
+				if (!nocable)
+					nocable = t ? t : 1u;
+				if (t - nocable >= 3000u) {
+					ui_power_off_screen();
+					at32_power_off();
+				}
+			} else {
+				nocable = 0u;
+			}
+			if (t - t_draw >= 1000u) {
+				t_draw = t;
+				ui_charge_screen(cs->batt_level, cs->batt_charging);
+			}
+			if (t - t_start >= 60000u)
+				lcd_set_brightness(0u);                     /* the screen goes dark after a minute; the long press still starts the camera */
+		}
+		A.charge_mode = 0u;
+		lcd_set_brightness(g_set.brightness);
+	}
 	cam_show_enable();
 	A.last_input_ms = now_ms();
 	(void)ui_frame(now_ms() + 100u);                   /* first UI frame (status, soft keys) before the SD card is touched */
@@ -506,6 +632,19 @@ void m1_main(void)
 	/* SD card: settings + photos. Video keeps running from the interrupts meanwhile. */
 	if (store_open() == 0) {
 		cam_mark(MK_SD_READY);
+		if (store_expand_needed()) {                        /* first start of the install image on a bigger card */
+			int er;
+
+			prep_t0 = now_ms();
+			ui_card_prep_screen(0u);
+			store_idle_hook = expand_idle;                  /* AT32 + camera bring-up keep being served, the plate counts the seconds */
+			er = store_expand_run();
+			store_idle_hook = 0;
+			if (er < 0) {                                   /* E10: not silent - saves are locked until the next start repeats it */
+				AS.card_fail = (uint32_t)(-er);
+				ui_toast_error(S_CARD_FAIL, S_CARD_FAIL_SUB);
+			}
+		}
 		if (store_settings_load(&g_set) == 0)
 			settings_sanitize(&g_set);
 		else
@@ -523,9 +662,24 @@ void m1_main(void)
 		ui_set_lang(g_set.lang);
 	}
 	lcd_set_brightness(g_set.brightness);
+	wdt_arm(WDT_RUN_IDX);                               /* from here on a hung main loop ends in a reset */
 
 	for (;;) {
 		uint32_t t = now_ms();
+
+		if (!A.loop_t0) {
+			A.loop_t0 = t ? t : 1u;
+			fault_run_mark(1);                          /* R1: from here on a reset (watchdog / exception) counts as a crash for the loader */
+		}
+		if (!A.boot_ok_done && (t - A.loop_t0) >= app_boot_ok_ms && !AS.usb_active) {          /* the main loop runs: the loader's failed-start count goes (E1) */
+			A.boot_ok_done = 1u;
+			(void)store_boot_ok(1);
+		}
+		if (!A.healthy_done && (t - A.loop_t0) >= app_healthy_ms && !AS.usb_active) {          /* minutes without a crash: earlier crash evidence goes */
+			A.healthy_done = 1u;
+			(void)store_boot_ok(2);
+		}
+		wdt_feed();                                     /* only the main loop (and its idle hook / SD transfers) feeds: never an ISR */
 
 		at32_poll();
 		handle_keys();
@@ -539,7 +693,7 @@ void m1_main(void)
 			app_save_settings_now();
 			ui_power_off_screen();
 			snd_play(SND_POWEROFF);
-			at32_power_off();
+			power_off();
 		}
 		services();
 		time_service();

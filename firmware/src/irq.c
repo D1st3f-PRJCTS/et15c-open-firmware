@@ -76,6 +76,10 @@ void irq_dispatch(void)
 	uint32_t base = (uint32_t)(uintptr_t)irq_table;
 	if (vec >= base && vec < base + sizeof(irq_table) && ((vec & 3u) == 0u)) {
 		irq_fn_t fn = *(irq_fn_t *)(uintptr_t)vec;
+		if (fn == irq_spurious) {                       /* L9: an enabled source nobody handles would livelock the CPU: switch it off */
+			irq_disable((vec - base) / 4u);
+			return;
+		}
 		if (fn)
 			fn();
 		return;

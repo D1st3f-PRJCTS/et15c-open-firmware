@@ -52,6 +52,8 @@ static uint64_t ticks_locked(void)
 	uint32_t cur = rd(TMR2_CUR);
 	/* Down-counter: delta = (last_cur - cur) mod 2^32 */
 	uint32_t delta = last_cur - cur;
+	if (delta >= 0x80000000u)                       /* L9: a stale / bogus CUR sample (the device showed +178 s jumps): ignore it, keep the base */
+		return total_ticks;
 	last_cur = cur;
 	total_ticks += (uint64_t)delta;
 	return total_ticks;

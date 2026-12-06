@@ -271,7 +271,7 @@ def main():
     d, fat, cl = S.card_with_stock()
     d.extend(bytes((-len(d) // 512) % 1024 * 512))          # the card model reports whole multiples of 1024 blocks
     mbr_before = bytes(d[:2048 * 512])
-    r = T.Run("USB", spl=True, card=d, status=0x24)
+    r = T.Run("USB", spl=True, card=d, status=0x24, bmp=True)
     usb = UsbModel(r.soc)
     r.soc.usb = usb
     h = Host(r, usb)
@@ -395,6 +395,20 @@ def main():
     assert not usb.tx_stalled and not usb.rx_stalled
     h.bot(9, bytes(6), 0, False)
     assert csw(list(usb.in_pkts)) == (9, 0, 0)
+    # host eject (or the user leaving the session) with the cable still plugged: the device STAYS enumerated as an empty reader,
+    # the camera runs again and FatFs works (no disconnect: the PC must not lose the device)
+    h.bot(10, bytes([0x1B, 0, 0, 0, 0x02, 0]), 0, False)
+    assert csw(list(usb.in_pkts)) == (10, 0, 0)
+    r.run_for(1.5)
+    assert not usb.stopped, "the device disconnected after the eject"
+    f1 = r.probe("frames")
+    r.run_for(1.0)
+    assert r.probe("frames") > f1 + 10, "video did not resume after the eject"
+    h.bot(11, bytes(6), 0, False)
+    assert csw(list(usb.in_pkts)) == (11, 0, 1), "an ejected reader must answer NOT READY"
+    h.bot(12, bytes([0x03, 0, 0, 0, 18, 0]), 18, True)
+    p = list(usb.in_pkts)
+    assert p[0][2] == 2 and p[0][12] == 0x3A, hexs(p[0])           # NOT READY, medium not present
     # eject-free exit: unplug (AT32 reports no charger) -> the controller is disconnected, the camera resumes, FatFs works again
     r.soc.status = 0x04
     h.wait(lambda: usb.stopped, 15.0, "soft-disconnect after the cable went away")

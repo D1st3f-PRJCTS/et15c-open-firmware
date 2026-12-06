@@ -173,6 +173,19 @@ static void test_bot(void)
 		run();
 		check_csw(14, 0, 0);
 		CHECK(disk[40 * 512] == 0xA0 && disk[43 * 512 - 1] == (uint8_t)(0xA0 + (3 * 512 / mp) - 1));
+		/* M4: the host ends the data phase early with a short packet: only whole blocks are written, phase error + OUT stall, no buffer overrun */
+		{ uint32_t sh = mp / 4u, k;
+		  uint8_t before = disk[63 * 512];
+		  wr[5] = 60; wr[7] = 0; wr[8] = 8;
+		  reset_q(); cbw(46, 8 * 512, 0, wr, 10);
+		  for (k = 0; k < 3 * 512; k += mp) { memset(pkt, 0xB0, mp); push_out(pkt, (int)mp); }
+		  memset(pkt, 0xC0, sh); push_out(pkt, (int)sh);
+		  run();
+		  CHECK(halt_out);
+		  clear_halts(); run();
+		  check_csw(46, 8 * 512 - 3 * 512 - sh, 2);
+		  CHECK(disk[60 * 512] == 0xB0 && disk[63 * 512 - 1] == 0xB0 && disk[63 * 512] == before);
+		  reset_q(); cbw(47, 0, 0, tur, 6); run(); check_csw(47, 0, 0); }
 		wr[5] = (uint8_t)last; wr[8] = 2;
 		reset_q(); cbw(15, 1024, 0, wr, 10); run();
 		CHECK(halt_out);
@@ -210,6 +223,21 @@ static void test_bot(void)
 	  reset_q(); cbw(43, 0, 0, tur, 6); run(); check_csw(43, 0, 1);
 	  reset_q(); cbw(44, 18, 1, rs, 6); run(); CHECK(inq[0][2] == 6 && inq[0][12] == 0x28); check_csw(44, 0, 0);
 	  reset_q(); cbw(45, 0, 0, tur, 6); run(); check_csw(45, 0, 0); }
+	{ /* M3: abort in the middle of a WRITE(10): nothing after the abort reaches the disk */
+	  uint8_t pk[512]; uint32_t mp = 512u, sum_before; int k;
+	  msc_set_online(1); reset_q(); cbw(50, 0, 0, tur, 6); run(); (void)msc_ejected();
+	  wr[5] = 80; wr[7] = 0; wr[8] = 8;
+	  reset_q(); cbw(51, 8 * 512, 0, wr, 10); msc_poll();
+	  for (k = 0; k < 8; k++) { memset(pk, 0xD0 + k, mp); push_out(pk, (int)mp); }
+	  for (k = 0; k < 6; k++) msc_poll();                    /* CBW + a few packets (the buffer is flushed at 4096 B or at the end) */
+	  sum_before = (uint32_t)disk[80 * 512] + disk[87 * 512 + 511];
+	  msc_abort_data();
+	  CHECK(halt_out);
+	  outq_n = outq_r = 0;                                   /* the host sends nothing more (it was told to stall) */
+	  run();
+	  CHECK((uint32_t)disk[80 * 512] + disk[87 * 512 + 511] == sum_before);
+	  CHECK(disk[87 * 512 + 511] != 0xD7 && disk[80 * 512] != 0xD0);
+	  clear_halts(); run(); check_csw(51, 8 * 512 - 6 * 512, 1); (void)mp; }
 	{ uint8_t eject[6] = { 0x1B, 0, 0, 0, 2, 0 }; reset_q(); cbw(30, 0, 0, eject, 6); run(); check_csw(30, 0, 0); CHECK(msc_ejected()); }
 	{ const struct msc_stats *st = msc_get_stats(); CHECK(st->reads >= 6 && st->writes >= 2 && st->blocks_r > 40 && st->blocks_w >= 6); }
 	printf("  bulk-only: INQUIRY / TUR / REQUEST SENSE / READ CAPACITY / READ(10) incl. the last sector and out of range / WRITE(10) /\n"

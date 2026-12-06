@@ -14,6 +14,8 @@ struct appst {
 	uint32_t usb_host, usb_offer, usb_start_req;         /* a host is on the bus; usb_offer = the plate / soft key stay until any key dismisses them */
 	uint32_t usb_active, usb_exit_req;       /* USB mass-storage session running: the card belongs to the host, video is paused */
 	uint32_t usb_blocks_r, usb_blocks_w;
+	uint32_t card_fail;                      /* the first-boot expand failed with this code (0 = fine): the volume is locked until the next start */
+	uint32_t batt_crit;                      /* battery <= level 1 for 60 s without a charger: saves / deletes are refused, shutdown at 90 s (stock behaviour) */
 	uint32_t clock_ok;                        /* the AT32 RTC delivered a plausible date (else photos carry a counter) */
 	uint32_t ui_us, ui_us_max;                /* duration of the last / longest UI frame (build + render) */
 };

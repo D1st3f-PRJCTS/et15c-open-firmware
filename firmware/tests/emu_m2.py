@@ -32,7 +32,7 @@ from unicorn.arm_const import (
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.abspath(os.path.join(HERE, ".."))
-OUT_DIR = os.path.join(FW_DIR, "out")
+OUT_DIR = os.environ.get("ET15C_OUT") or os.path.join(FW_DIR, "out")      # ET15C_OUT: a snapshot of out/ so a rebuild does not disturb a running test
 STOCK_DUMP = "/home/d1st3f/et15c/et15c-stock-SVer119.bin"
 BL_BIN = "/home/d1st3f/et15c/analysis/perf/bl.bin"
 BL_RW_BIN = "/home/d1st3f/et15c/analysis/perf/bl_rw.bin"
@@ -263,6 +263,9 @@ class XcoreSensorMock:
         # Header telemetry at +0x0470..+0x048B
         t_min = 18.4
         t_max = 62.5 + (0.5 if self.palette != 9 else 0.0)
+        stamp = getattr(self, "stamp", False)            # H2 test: every frame carries its number in the header AND in the plane
+        if stamp:
+            t_max = 62.5 + (self.frame_seq % 10) * 0.1
         struct.pack_into("<ffIIII", buf, 0x0470, t_min, t_max, 0, 760, 280, 200)
         # Wait: exact offsets from sensor.c:
         # 0x0470 = f32 t_min, 0x0474 = f32 t_max
@@ -305,15 +308,17 @@ class XcoreSensorMock:
                 Y = max(16, min(235, int(16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0)))
                 U = max(16, min(240, int(128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)))
                 V = max(16, min(240, int(128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)))
-                # YUYV bytes for pixel pair (x2, x2+1)
+                # YVYU bytes for pixel pair (x2, x2+1) (the module's byte order: Y V Y U)
                 buf[row + x2 * 2 + 0] = Y
-                buf[row + x2 * 2 + 1] = U
+                buf[row + x2 * 2 + 1] = V
                 buf[row + x2 * 2 + 2] = Y
-                buf[row + x2 * 2 + 3] = V
+                buf[row + x2 * 2 + 3] = U
                 pv = 3200 + int(val * 6400)                    # raw temperature plane follows the picture (palette learning test)
                 struct.pack_into("<HH", buf, 0x1600 + (y * 192 + x2) * 2, pv, pv)
         for off in (0xBF40, 0xBF42, 0xC0C0, 0xC0C2):
             struct.pack_into("<H", buf, 0x1600 + off, 4800)
+        if stamp:                                        # after the plane-follows-picture loop: pixel 0 carries the frame number
+            struct.pack_into("<H", buf, 0x1600, 3200 + self.frame_seq)
         return bytes(buf)
 
 
@@ -329,8 +334,8 @@ def run_defe_scale(uc, src_yuv_addr, dst_argb_addr, in_w, in_h, out_w, out_h):
             ix = min(in_w - 1, (ox * in_w) // out_w)
             pair = (ix & ~1) * 2
             y_val = yuv[row_off + ix * 2]
-            u_val = yuv[row_off + pair + 1]
-            v_val = yuv[row_off + pair + 3]
+            v_val = yuv[row_off + pair + 1]
+            u_val = yuv[row_off + pair + 3]
             c = y_val - 16
             d = u_val - 128
             e = v_val - 128

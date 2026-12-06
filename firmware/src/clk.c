@@ -54,8 +54,14 @@ void clk_ensure_boot0_safe(void)
 	wr(CCU_PLL_PERIPH, 0x80041800u);
 	wr(CCU_AHB_APB, 0x00012110u);
 	wr(CCU_PLL_CPU, (rd(CCU_PLL_CPU) & 0xFFFCE0CCu) | 0x80001000u);
-	while (!(rd(CCU_PLL_CPU) & (1u << 28)))
-		;
+	{
+		uint32_t n = 2000000u;                          /* bounded: a PLL that never locks must not freeze the start */
+
+		while (!(rd(CCU_PLL_CPU) & (1u << 28)) && --n)
+			;
+		if (!n)
+			return;                                 /* stay on the 24 MHz source: slow, but alive */
+	}
 	wr(CCU_CPU_CFG, (rd(CCU_CPU_CFG) & ~0x30000u) | 0x20000u);
 }
 
@@ -63,6 +69,10 @@ void clk_set_video_390m(void)
 {
 	/* Match stock bootloader & app: N=65 (0x40), M=4 (0x3) -> 24*65/4 = 390 MHz */
 	wr(CCU_PLL_VIDEO, 0x83004003u);
-	while (!(rd(CCU_PLL_VIDEO) & (1u << 28)))
-		;
+	{
+		uint32_t n = 2000000u;                          /* bounded; the LCD stays dark if the video PLL never locks */
+
+		while (!(rd(CCU_PLL_VIDEO) & (1u << 28)) && --n)
+			;
+	}
 }

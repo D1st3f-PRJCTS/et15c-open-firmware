@@ -17,6 +17,7 @@ enum i2cbb_status {
 };
 
 void i2cbb_init(uint32_t half_us, uint32_t stretch_ms);
+void i2cbb_set_stretch(uint32_t stretch_ms);      /* clock-stretch tolerance per SCL release */
 void i2cbb_set_stretch_ms(uint32_t ms);
 void i2cbb_set_idle(void (*fn)(void));   /* called while waiting for a stretching slave */
 int i2cbb_write(uint8_t addr7, const uint8_t *buf, uint32_t len);   /* 0 ok, -1 failed */

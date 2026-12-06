@@ -5,6 +5,8 @@
 #include "settings.h"
 #include "app.h"
 #include "timer.h"
+#include "wdt.h"
+#include "store.h"
 
 DSTATUS disk_status(BYTE pdrv)
 {
@@ -22,6 +24,7 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count)
 {
 	if (pdrv != 0 || !sd_ready())
 		return RES_NOTRDY;
+	wdt_feed();                                           /* long file operations (delete-all, expand) stay alive */
 	return sd_read((uint32_t)sector, count, buff) == 0 ? RES_OK : RES_ERROR;
 }
 
@@ -29,6 +32,9 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
 {
 	if (pdrv != 0 || !sd_ready())
 		return RES_NOTRDY;
+	wdt_feed();
+	if (store_idle_hook)
+		store_idle_hook();
 	return sd_write((uint32_t)sector, count, buff) == 0 ? RES_OK : RES_ERROR;
 }
 

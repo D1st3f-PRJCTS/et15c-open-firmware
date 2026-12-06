@@ -45,7 +45,7 @@ static struct {
 	uint32_t scr, now, last_ms;
 	uint32_t latch_ms;
 	uint32_t toast_until, toast_kind, toast_title, toast_sub_id;
-	char toast_text[24];
+	char toast_text[96];                        /* worst case: the longest UTF-8 title (37 B) or "Збережено ir4294967295.bmp" (35 B), bounded copies only */
 	uint32_t pal_entry;                         /* palette at the time the sheet opened (Back restores it) */
 	int32_t rec[4];
 	uint32_t rec_n;
@@ -276,16 +276,16 @@ struct live_view {
 	int32_t ctr, mx, mn;
 	int16_t mxx, mxy, mnx, mny;
 	uint32_t pal;
-	char status_l[24], status_r[28], big[14], cap[44], hot[14], cold[14], smax[10], smin[10], rng[16], eps[12], pct[8];
-	char alarm_l[28];
-	char warm_sub[56];
+	char status_l[40], status_r[40], big[20], cap[64], hot[20], cold[20], smax[16], smin[16], rng[24], eps[16], pct[12];
+	char alarm_l[44];
+	char warm_sub[72];
 };
 static struct live_view LV;
 
 struct marker {
 	int x, y;
 	uint32_t col, tcol;
-	char txt[14];
+	char txt[20];
 	int chx, chy, chw, leader;        /* value chip position (chosen by marker_place), leader line to the crosshair */
 	int bx, by, bw, bh;               /* bounding box of crosshair + chip + leader (the component rectangle) */
 };
@@ -373,19 +373,27 @@ static int chip_free(int x, int y, int w, int h)
 	       !rects_hit(x, y, w, h, 6, 342, 308, 84);
 }
 
-/* The crosshair stays at the true position; the value chip goes to the first free side: right, left, above, below. If the point sits
- * under the readout card (or nothing is free) the chip is drawn just above the card with a short leader. */
+/* nearest point of the chip rectangle to the crosshair centre */
+static void chip_near(const struct marker *m, int *nx, int *ny)
+{
+	int x = m->x, y = m->y;
+
+	*nx = x < m->chx ? m->chx : x > m->chx + m->chw ? m->chx + m->chw : x;
+	*ny = y < m->chy ? m->chy : y > m->chy + 22 ? m->chy + 22 : y;
+}
+
+/* The crosshair stays at the true position; the value chip goes to the first free side: right, left, above, below. When none of those
+ * is free (point under the status pill, scale column or readout card) the chip takes the free spot NEAREST to the point - it may lie
+ * over the picture, only the pill / scale / card rectangles are avoided - and a thin leader joins it to the crosshair. */
 static void marker_place(struct marker *m)
 {
-	int w = gfx_text_w(FONT_F13S, m->txt) + 14, h = 22, cx = m->x, cy = m->y, x, y, ok = 0, i;
+	int w = gfx_text_w(FONT_F13S, m->txt) + 14, h = 22, cx = m->x, cy = m->y, x = 0, y = 0, ok = 0, i;
 	int cand[4][2];
 
 	cand[0][0] = cx + 12;       cand[0][1] = cy - 11;
 	cand[1][0] = cx - 12 - w;   cand[1][1] = cy - 11;
 	cand[2][0] = cx - w / 2;    cand[2][1] = cy - 12 - h;
 	cand[3][0] = cx - w / 2;    cand[3][1] = cy + 14;
-	x = cand[0][0];
-	y = cand[0][1];
 	m->leader = 0;
 	for (i = 0; i < 4 && !ok; i++) {
 		x = cand[i][0];
@@ -396,10 +404,29 @@ static void marker_place(struct marker *m)
 			if (x + w > 316)
 				x = 316 - w;
 		}
-		if (cy + 10 < 342 && chip_free(x, y, w, h))
+		if (chip_free(x, y, w, h))
 			ok = 1;
 	}
 	if (!ok) {
+		int best = 0x7FFFFFFF, px, py;
+
+		for (py = 44; py + h <= 428; py += 2) {
+			for (px = 4; px + w <= 316; px += 3) {
+				int nx = cx < px ? px : cx > px + w ? px + w : cx, ny = cy < py ? py : cy > py + h ? py + h : cy;
+				int dx = nx - cx, dy = ny - cy, d = dx * dx + dy * dy;
+
+				if (d < 11 * 11 || d >= best || !chip_free(px, py, w, h))
+					continue;
+				best = d;
+				x = px;
+				y = py;
+				ok = 1;
+			}
+		}
+		if (ok && best > 16 * 16)
+			m->leader = 1;
+	}
+	if (!ok) {                                          /* nothing free at all: above the card */
 		x = cx - w / 2;
 		if (x > 266 - w)
 			x = 266 - w;
@@ -418,8 +445,6 @@ static void marker_place(struct marker *m)
 		if (y < y0) y0 = y;
 		if (x + w > x1) x1 = x + w;
 		if (y + h > y1) y1 = y + h;
-		if (m->leader && y1 < 342)
-			y1 = 342;
 		if (x0 < 0) x0 = 0;
 		if (y0 < 0) y0 = 0;
 		if (x1 > 320) x1 = 320;
@@ -437,10 +462,26 @@ static void d_marker(const void *arg)
 	gfx_fill(cx - 10, cy - 2, 20, 4, 0x8C000000u);
 	gfx_fill(cx - 1, cy - 9, 2, 18, m->col);
 	gfx_fill(cx - 9, cy - 1, 18, 2, m->col);
-	if (m->leader) {                                    /* the point is behind the card: a short leader from the chip to the card edge */
-		int lx = m->chx + m->chw / 2;
+	if (m->leader) {                                    /* the chip is not next to its point: a thin leader (Bresenham) to the crosshair */
+		int nx, ny, dx, dy, sx, sy, err, x, y;
 
-		gfx_fill(lx, m->chy + 22, 2, 342 - (m->chy + 22), m->col);
+		chip_near(m, &nx, &ny);
+		x = nx;
+		y = ny;
+		dx = cx > nx ? cx - nx : nx - cx;
+		dy = cy > ny ? ny - cy : cy - ny;                 /* -|dy| */
+		sx = nx < cx ? 1 : -1;
+		sy = ny < cy ? 1 : -1;
+		err = dx + dy;
+		for (;;) {
+			int e2 = 2 * err;
+
+			if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= 12 * 12)
+				break;
+			gfx_fill(x, y, 2, 2, m->col);
+			if (e2 >= dy) { err += dy; x += sx; }
+			if (e2 <= dx) { err += dx; y += sy; }
+		}
 	}
 	(void)chip(m->chx, m->chy, FONT_F13S, m->tcol, m->txt, 7);
 }
@@ -580,7 +621,7 @@ static void live_latch(void)
 		(void)ui_put_s(q, unit_str());
 		q = ui_put_s(v->status_r, ui_str(S_THRESHOLD));
 		q = ui_put_s(q, " ");
-		q = ui_put_dec(q, (uint32_t)g_set.alarm_c);
+		q = put_t(q, (int32_t)g_set.alarm_c * 10, 0);                 /* L11: the threshold is stored in C, shown in the chosen unit */
 		q = ui_put_s(q, " ");
 		(void)ui_put_s(q, unit_str());
 	}
@@ -726,7 +767,7 @@ static void build_pal(void)
 }
 
 /* ---------------------------------------------------------------- generic list rows (settings, about) */
-enum { E_EMIS = 1, E_DIST, E_RANGE, E_COMP, E_UNITS, E_LIMIT, E_BRIGHT, E_SLEEP, E_OFF, E_LANG, E_VOLUME,
+enum { E_EMIS = 1, E_DIST, E_RANGE, E_COMP, E_UNITS, E_LIMIT, E_BRIGHT, E_SLEEP, E_OFF, E_LANG, E_VOLUME, E_FMT,
        R_ALARM_EN, R_SOUND, R_GALLERY, R_DELALL, R_ABOUT, R_VER, R_BATT, R_CARD, R_DEBUG, R_BTEST, R_TIME, R_USB, R_USBGO };
 enum { RK_LINK, RK_TOGGLE, RK_INFO };
 struct lrow { uint8_t id, kind; };
@@ -738,10 +779,10 @@ static const struct lrow g_alarm[] = { { R_ALARM_EN, RK_TOGGLE }, { E_LIMIT, RK_
                                        { E_VOLUME, RK_LINK } };
 static const struct lrow g_dev[] = { { E_BRIGHT, RK_LINK }, { E_SLEEP, RK_LINK }, { E_OFF, RK_LINK }, { E_LANG, RK_LINK },
                                      { R_USB, RK_TOGGLE }, { R_TIME, RK_LINK }, { R_ABOUT, RK_LINK } };
-static const struct lrow g_photo[] = { { R_GALLERY, RK_LINK }, { R_DELALL, RK_LINK } };
+static const struct lrow g_photo[] = { { R_GALLERY, RK_LINK }, { R_DELALL, RK_LINK }, { E_FMT, RK_LINK } };
 static const struct lrow g_usbgo[] = { { R_USBGO, RK_LINK } };
 static const struct lgroup set_groups[] = {
-	{ S_G_MEASURE, 5, g_meas }, { S_G_ALARM, 4, g_alarm }, { S_G_DEVICE, 7, g_dev }, { S_G_PHOTOS, 2, g_photo },
+	{ S_G_MEASURE, 5, g_meas }, { S_G_ALARM, 4, g_alarm }, { S_G_DEVICE, 7, g_dev }, { S_G_PHOTOS, 3, g_photo },
 };
 static const struct lrow g_info[] = { { R_VER, RK_INFO }, { R_BATT, RK_INFO }, { R_CARD, RK_INFO } };
 static const struct lrow g_tools[] = { { R_DEBUG, RK_LINK }, { R_BTEST, RK_LINK } };
@@ -776,6 +817,7 @@ static void choice_text(uint32_t id, uint32_t i, char *d)
 	switch (id) {
 	case E_RANGE: (void)ui_put_s(d, range_str(i)); break;
 	case E_UNITS: (void)ui_put_s(d, i ? "°F" : "°C"); break;
+	case E_FMT: (void)ui_put_s(d, ui_str(i ? S_FMT_BMP : S_FMT_JPG)); break;
 	case E_SLEEP: {
 		struct settings t = g_set;
 		t.sleep_idx = (uint8_t)i;
@@ -802,6 +844,7 @@ static uint32_t choice_get(uint32_t id)
 	switch (id) {
 	case E_RANGE: return g_set.range;
 	case E_UNITS: return g_set.units;
+	case E_FMT: return g_set.photo_fmt;
 	case E_SLEEP: return g_set.sleep_idx;
 	case E_OFF: return g_set.off_idx;
 	default: return g_set.lang == LANG_UA ? 1u : 0u;      /* list order: English, Українська */
@@ -813,6 +856,7 @@ static void choice_set(uint32_t id, uint32_t v)
 	switch (id) {
 	case E_RANGE: g_set.range = (uint8_t)v; break;
 	case E_UNITS: g_set.units = (uint8_t)v; break;
+	case E_FMT: g_set.photo_fmt = (uint8_t)v; break;
 	case E_SLEEP: g_set.sleep_idx = (uint8_t)v; break;
 	case E_OFF: g_set.off_idx = (uint8_t)v; break;
 	default: g_set.lang = (uint8_t)(v ? LANG_UA : LANG_EN); break;
@@ -822,7 +866,7 @@ static void choice_set(uint32_t id, uint32_t v)
 
 static int is_choice(uint32_t id)
 {
-	return id == E_RANGE || id == E_UNITS || id == E_SLEEP || id == E_OFF || id == E_LANG;
+	return id == E_RANGE || id == E_UNITS || id == E_SLEEP || id == E_OFF || id == E_LANG || id == E_FMT;
 }
 
 static int32_t num_get(uint32_t id)
@@ -890,11 +934,11 @@ static const char *num_unit(uint32_t id)
 static void row_text(uint32_t id, char *label, char *val)
 {
 	static const uint16_t names[] = { 0, S_EMISSIVITY, S_DISTANCE, S_RANGE, S_COMP, S_UNITS, S_ALARM_LIMIT, S_BRIGHTNESS,
-	                                  S_SLEEP_AFTER, S_OFF_AFTER, S_LANGUAGE, S_VOLUME };
+	                                  S_SLEEP_AFTER, S_OFF_AFTER, S_LANGUAGE, S_VOLUME, S_PHOTO_FMT };
 	char *q;
 
 	label[0] = val[0] = '\0';
-	if (id >= 1u && id <= E_VOLUME)
+	if (id >= 1u && id <= E_FMT)
 		(void)ui_put_s(label, ui_str(names[id]));
 	if (id == E_EMIS || id == E_DIST || id == E_COMP || id == E_LIMIT || id == E_BRIGHT || id == E_VOLUME) {
 		num_text(id, num_get(id), val);
@@ -1285,7 +1329,7 @@ static void build_edit(void)
 
 	if (is_choice(E.id)) {
 		uint32_t n = choice_n(E.id), cur = choice_get(E.id);
-		static const uint16_t tl[] = { 0, 0, 0, S_RANGE, 0, S_UNITS, 0, 0, S_SLEEP_AFTER, S_OFF_AFTER, S_LANGUAGE };
+		static const uint16_t tl[] = { 0, 0, 0, S_RANGE, 0, S_UNITS, 0, 0, S_SLEEP_AFTER, S_OFF_AFTER, S_LANGUAGE, 0, S_PHOTO_FMT };
 
 		y = 56;
 		gfx_comp(40, 0, 0, 320, 480, 1u, d_page, 0);
@@ -1677,9 +1721,9 @@ static const char *photo_word(uint32_t n)
 	return n == 1u ? ui_str(S_PHOTO_WORD1) : ui_str(S_PHOTO_WORD2);
 }
 
-struct th { int x, y; uint32_t disp, slot; uint8_t state, focus, pal; char txt[12]; };
-static struct th TH[8];
-static char gal_meta_l[40], gal_meta_r[24];
+struct th { int x, y; uint32_t disp, slot; uint8_t state, focus, pal; char txt[20]; };
+static struct th TH[9];                          /* the 3 x 3 grid: nine thumbnails (L11: the ninth was never drawn with 8) */
+static char gal_meta_l[56], gal_meta_r[40];
 
 static void d_gal_meta(const void *arg)
 {
@@ -1756,7 +1800,7 @@ static void build_gal(void)
 			struct th *t = &TH[nth];
 			int y = 76 + (int)r * 131, x = 12 + (int)c * 101;
 
-			if (disp >= G.n || nth >= 8u)
+			if (disp >= G.n || nth >= 9u)
 				continue;
 			t->x = x; t->y = y; t->disp = disp; t->slot = disp;
 			t->state = G.tstate[disp];
@@ -2165,7 +2209,8 @@ static void confirm_key(uint32_t cell, uint32_t kind)
 		if (which == 2u) {
 			if (U.scr != SC_GAL && U.scr != SC_VIEW)
 				cam_video_pause(1);
-			(void)store_photo_delete_all();
+			if (!AS.batt_crit)
+				(void)store_photo_delete_all();
 			if (U.scr != SC_GAL && U.scr != SC_VIEW)
 				cam_video_pause(0);
 			if (U.scr == SC_GAL || U.scr == SC_VIEW) {
@@ -2173,7 +2218,8 @@ static void confirm_key(uint32_t cell, uint32_t kind)
 				gal_reload();
 			}
 		} else if (which == 1u && G.n) {
-			(void)store_photo_delete(gal_num(G.sel));
+			if (!AS.batt_crit)
+				(void)store_photo_delete(gal_num(G.sel));
 			gal_reload();
 			if (U.scr == SC_VIEW) {
 				if (G.n)
@@ -2212,10 +2258,17 @@ static void live_key(uint32_t cell, uint32_t kind)
 				gal_open();
 			} else if (!store_present()) {
 				ui_toast_error(S_NO_CARD, S_SAVE_FAIL_SUB);
-			} else if (app_save_photo(&n) == 0) {
-				ui_toast_saved(n);
 			} else {
-				ui_toast_error(S_SAVE_FAIL, S_SAVE_FAIL_SUB);
+				int sr = app_save_photo(&n);
+
+				if (sr == 0)
+					ui_toast_saved(n, g_set.photo_fmt);
+				else if (sr == -3)
+					ui_toast_error(S_LOW_BATT, S_LOW_BATT_SUB);
+				else if (sr == -7)
+					ui_toast_error(S_CARD_FAIL, S_CARD_FAIL_SUB);        /* E3: the volume is locked after a failed first-boot expand */
+				else
+					ui_toast_error(S_SAVE_FAIL, S_SAVE_FAIL_SUB);
 			}
 		} else if (kind == UK_LONG) {                                 /* MARK long: clear the recorded points */
 			U.rec_n = 0u;
@@ -2285,7 +2338,7 @@ static void set_activate(void)
 		else
 			g_set.sound = (uint8_t)!g_set.sound;
 		app_settings_changed();
-	} else if (id >= 1u && id <= E_VOLUME) {
+	} else if (id >= 1u && id <= E_FMT) {
 		edit_open(id, SC_SET);
 	} else if (id == R_GALLERY) {
 		gal_open();
@@ -2527,20 +2580,31 @@ void ui_open_btest(void)
 	gfx_invalidate();
 }
 
-void ui_toast_saved(uint32_t num)
+void ui_toast_saved(uint32_t num, uint32_t fmt)
 {
-	char *q = ui_put_s(U.toast_text, ui_str(S_SAVED));
+	char t[96], d[12];
+	char *q = ui_put_sn(t, sizeof(t), ui_str(S_SAVED));
+	uint32_t n, pad;
 
-	q = ui_put_s(q, " ir");
-	q = ui_put_dec(q, num);
-	(void)ui_put_s(q, ".bmp");
+	q = ui_put_sn(q, (uint32_t)(sizeof(t) - (uint32_t)(q - t)), fmt ? " ir" : " IR_");
+	if ((uint32_t)(q - t) + 24u < sizeof(t)) {
+		(void)ui_put_dec(d, num);
+		for (n = 0; d[n]; n++)
+			;
+		if (!fmt)
+			for (pad = n; pad < 4u; pad++)
+				*q++ = '0';
+		q = ui_put_s(q, d);
+		(void)ui_put_s(q, fmt ? ".bmp" : ".jpg");
+	}
+	(void)ui_put_sn(U.toast_text, sizeof(U.toast_text), t);
 	U.toast_kind = 1u;
 	U.toast_until = timer_ms() + 2000u;
 }
 
 void ui_toast_error(uint32_t title_id, uint32_t sub_id)
 {
-	(void)ui_put_s(U.toast_text, ui_str(title_id));
+	(void)ui_put_sn(U.toast_text, sizeof(U.toast_text), ui_str(title_id));
 	U.toast_kind = 2u;
 	U.toast_sub_id = sub_id;
 	U.toast_until = timer_ms() + 2500u;
@@ -2554,6 +2618,49 @@ int ui_pauses_video(void)
 void ui_wake(void)
 {
 	U.last_ms = 0u;
+}
+
+void ui_charge_screen(uint32_t level, int charging)
+{
+	static struct plate P;
+	static char t[64];
+	char *q = ui_put_sn(t, sizeof(t), ui_str(charging ? S_CHARGING : S_BATTERY));
+
+	if ((uint32_t)(q - t) + 12u < sizeof(t)) {
+		q = ui_put_s(q, " ");
+		q = ui_put_dec(q, (level > 5u ? 5u : level) * 20u);
+		(void)ui_put_s(q, " %");
+	}
+	P.title = t;
+	P.sub = ui_str(S_CHARGE_HINT);
+	P.kind = 3u;
+	plate_layout(&P, 214);
+	gfx_begin();
+	gfx_comp(1, 0, 0, 320, 480, 1u, d_page, 0);
+	gfx_comp(2, P.x, P.y, P.w, P.h, 2u, d_plate, &P);
+	gfx_flush();
+}
+
+void ui_card_prep_screen(uint32_t secs)
+{
+	static struct plate P;
+	static char sub[64];
+	char *q = ui_put_sn(sub, sizeof(sub), ui_str(S_PREP_WARN));
+
+	if ((uint32_t)(q - sub) + 16u < sizeof(sub)) {
+		q = ui_put_s(q, " · ");
+		q = ui_put_dec(q, secs);
+		q = ui_put_s(q, " ");
+		(void)ui_put_s(q, ui_str(S_SEC));
+	}
+	P.title = ui_str(S_PREPCARD);
+	P.sub = sub;
+	P.kind = 3u;
+	plate_layout(&P, 214);
+	gfx_begin();
+	gfx_comp(1, 0, 0, 320, 480, 1u, d_page, 0);
+	gfx_comp(2, P.x, P.y, P.w, P.h, 2u, d_plate, &P);
+	gfx_flush();
 }
 
 void ui_power_off_screen(void)

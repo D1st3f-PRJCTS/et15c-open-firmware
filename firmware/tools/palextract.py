@@ -3,7 +3,7 @@
 
 Input: frame_palNN.bin files (NN = 0..14) saved by `dbg.py palcap` (one raw 0x31600-byte frame per palette, the module
 running). In every frame each pixel has a raw temperature (u16 at +0x1600, 192 wide x 256 high) and the colour the module
-gave it (YUV 4:2:2 at +0x19600: Y0 U Y1 V per pixel pair). Auto-scaling maps the frame's own min..max onto the palette,
+gave it (YUV 4:2:2 at +0x19600: Y0 V Y1 U per pixel pair). Auto-scaling maps the frame's own min..max onto the palette,
 so pairing the two gives the ramp: the raw range is cut into 64 equal bins, the median RGB of each bin (BT.601 limited
 range, the same matrix the DEFE uses) is one LUT entry, empty bins are interpolated. Frames with a flat scene leave
 bins empty: warm a hand / a cold object into the picture while capturing.
@@ -50,7 +50,7 @@ def extract(buf, nb=NB):
         row = YUV + y * W * 2
         for x2 in range(0, W, 2):
             o = row + x2 * 2
-            y0, u, y1, v = buf[o], buf[o + 1], buf[o + 2], buf[o + 3]
+            y0, v, y1, u = buf[o], buf[o + 1], buf[o + 2], buf[o + 3]
             for k, yy in ((0, y0), (1, y1)):
                 t = plane[y * W + x2 + k]
                 if not t:

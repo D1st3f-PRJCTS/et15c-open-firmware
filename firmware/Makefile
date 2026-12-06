@@ -14,18 +14,18 @@ OUT = out
 FW_SRCS = src/clk.c src/gpio.c src/timer.c src/wdt.c src/irq.c \
           src/uart.c src/at32.c src/twi.c src/dma.c src/spi1.c \
           src/defe.c src/sensor.c src/lcd.c src/font.c src/fb.c \
-          src/mmu.c src/main.c
+          src/mmu.c src/fault.c src/main.c
 
 FW_SRCS_M3 = src/clk.c src/gpio.c src/timer.c src/wdt.c src/irq.c src/uart.c src/at32.c src/dma.c src/spi1.c \
              src/defe.c src/lcd.c src/font.c src/fb.c src/mmu.c src/i2cbb.c src/cam.c src/ui.c src/strings.c src/gfx.c src/msc.c src/musb.c src/snd.c src/palette_lut.c src/font_data.c src/ui_scr.c \
-             src/settings.c src/store.c src/sd.c src/diskio_sd.c src/app.c src/libc.c \
+             src/settings.c src/jpeg.c src/rjpg.c src/fault.c src/store.c src/sd.c src/diskio_sd.c src/app.c src/libc.c \
              third_party/fatfs/ff.c third_party/fatfs/ffunicode.c
 
 DBG_SRCS = dbg/start.S dbg/dbg_main.c dbg/dbg_at32.c dbg/dbg_pins.c dbg/dbg_i2c.c dbg/dbg_unplug.c dbg/dbg_spi.c
 
-.PHONY: all stage_a m2 m3 dbg sdw spl app clean
+.PHONY: all stage_a m2 m3 dbg sdw spl app loader clean
 
-all: stage_a m2 m3 dbg sdw spl app
+all: stage_a m2 m3 dbg sdw spl app loader
 
 stage_a: $(OUT)/dram_init.bin
 
@@ -101,6 +101,22 @@ app: $(OUT)/m3.app
 
 $(OUT)/m3.app: $(OUT)/m3.bin spl/mkapp.py
 	python3 -I spl/mkapp.py $< $@
+
+# permanent loader (raw area LBA 64 of the user image): mounts the FAT partition, loads 0:/ET15C/OS.BIN, falls back to the raw OS copy at LBA 256
+loader: $(OUT)/loader.app
+
+$(OUT)/loader.elf: loader/start.S loader/loader.c loader/diskio.c loader/loader.lds src/sd.c src/timer.c src/libc.c third_party/fatfs/ff.c src/*.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS_COMMON) -Os -DET15C_LOADER $(LDFLAGS_COMMON) -Ithird_party/fatfs -Isrc -T loader/loader.lds \
+		loader/start.S loader/loader.c loader/diskio.c src/sd.c src/timer.c src/libc.c third_party/fatfs/ff.c -lgcc -o $@
+
+$(OUT)/loader.bin: $(OUT)/loader.elf
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(OUT)/loader.lst
+	@ls -l $@
+
+$(OUT)/loader.app: $(OUT)/loader.bin spl/mkapp.py
+	python3 -I spl/mkapp.py $< $@ --load 0x80010000
 
 DBG_LCD_SRCS = dbg/start_lcd.S dbg/dbg_lcd.c dbg/dbg_main.c dbg/dbg_at32.c dbg/dbg_pins.c \
                dbg/dbg_i2c.c dbg/dbg_unplug.c dbg/dbg_spi.c src/lcd.c src/fb.c src/font.c src/gpio.c src/clk.c

@@ -17,6 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import emu_m3 as T                                       # noqa: E402
 import fatimg as F                                       # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+import rjpg_gen as G                                     # noqa: E402
+import rjpg_verify as V                                  # noqa: E402
 
 LBA_A, LBA_B = 2044, 2046
 SETTINGS_SIZE = None
@@ -97,6 +100,11 @@ def pal_prev(r):
     tap(r, 0)                                              # MENU: done
 
 
+def tapx(r, cell, ev=1, wait=0.35):
+    """non-live screens: the soft keys are written (back, up, down, select), MENU / SAVE are mirrored"""
+    tap(r, 3 - cell if cell in (0, 3) else cell, ev, wait)
+
+
 def goto_row(r, idx):
     for _ in range(18):
         tap(r, 1, wait=0.06)
@@ -106,6 +114,7 @@ def goto_row(r, idx):
 
 
 def new_run(name, card, **kw):
+    kw.setdefault("bmp", True)                              # these scenarios inspect BMP photos; the JPEG ones are s9
     r = T.Run(name, spl=True, card=card, **kw)
     return r
 
@@ -246,10 +255,11 @@ def s4():
     assert "ir8.bmp" in ents, sorted(ents)
     n0 = len([1 for _, c, dd in r.soc.tx_log if c == 0x21])
     assert n0 == 0, "powered off too early"
-    r.run(lambda r: r.soc.regs.get(0x01C20C00 + 0xB8, 0) & 1, cap_s=r.soc.t / T.HZ + 80)   # 40 s idle -> power off, WDT armed
+    # 40 s idle -> power off: 0x21(00) and the 0.5 s watchdog reset (the OS runs a 10 s watchdog all the time since the H3 fix: wait for the frames)
+    r.run(lambda r: r.soc.regs.get(0x01C20C00 + 0xB8, 0) == 1 and any(c == 0x21 and dd == b"\x00" for _, c, dd in r.soc.tx_log), cap_s=r.soc.t / T.HZ + 80)
     offs = [dd for _, c, dd in r.soc.tx_log if c == 0x21]
     assert len(offs) >= 1 and all(x == b"\x00" for x in offs), offs
-    assert r.soc.regs.get(0x01C20C00 + 0xB8, 0) & 1, "watchdog reset not armed"
+    assert r.soc.regs.get(0x01C20C00 + 0xB8, 0) == 1, "watchdog reset not armed"
     assert F.check_fs(d)
     print("   sleep at 4 s, first key wakes only, 0x21(00) x%d + WDT after 12 s idle" % len(offs))
 
@@ -347,9 +357,155 @@ def s5():
     print("   OK")
 
 
+
+def s9():
+    print("[S9] photo consistency: picture metadata and temperature plane of a saved BMP come from the same frame (saves at many phases)")
+    d, fat, cl = card_with_stock()
+    r = new_run("S9", d)
+    r.soc.sensor.stamp = True
+    boot(r)
+    bad = []
+    for i in range(14):
+        r.run_for(0.011 * (i + 1) + 0.3)                    # a different phase of the 40 ms frame period each time
+        r.key(1, 0x01)
+        name = "ir%d.bmp" % (8 + i)
+        wait_file(r, d, cl, name)
+        ents, f = read_pics(d, cl)
+        bmp = f.read_file(ents[name])
+        mx = struct.unpack_from("<i", bmp, 0x4B042 + 0x24)[0]
+        seq = struct.unpack_from("<H", bmp, 0x4B07E)[0] - 3200
+        if mx != 625 + (seq % 10):
+            bad.append((name, mx, seq))
+        r.run_for(2.6)                                       # the "saved" toast is gone
+    assert not bad, "photos whose plane belongs to another frame than their metadata: %s" % bad
+    print("   14 photos at different phases: plane frame number == metadata frame number in all of them")
+
+
+def jpg_dir(d):
+    f = F.Fat(d)
+    root = f.listdir(2)
+    if "DCIM" not in root:
+        return f, {}
+    sub = f.listdir(root["DCIM"][1])
+    return f, ({k: v for k, v in f.listdir(sub["ET15C"][1]).items() if k not in (".", "..")} if "ET15C" in sub else {})
+
+
+def jpg_segments(data):
+    """-> {marker: [payload, ...]} of the header segments up to the first DQT / SOF / SOS"""
+    assert data[:2] == b"\xff\xd8"
+    p, segs = 2, {}
+    while p < len(data):
+        assert data[p] == 0xFF
+        m, ln = data[p + 1], struct.unpack_from(">H", data, p + 2)[0]
+        if m in (0xDB, 0xC0, 0xDA):
+            segs["body"] = p
+            break
+        segs.setdefault(m, []).append(data[p + 4:p + 2 + ln])
+        p += 2 + ln
+    return segs
+
+
+def jpg_plane_temps(data):
+    """the radiometric data of a photo as an independent reader sees it: FLIR chunks -> FFF -> RawData PNG -> counts -> FLIR formula"""
+    segs = jpg_segments(data)
+    chunks = {}
+    for pl in segs[0xE1]:
+        if pl[:5] == b"FLIR\0":
+            chunks[pl[6]] = pl[8:]
+            tot = pl[7] + 1
+    assert sorted(chunks) == list(range(tot)), (sorted(chunks), tot)
+    fff = b"".join(chunks[i] for i in range(tot))
+    assert fff[:4] == b"FFF\0" and struct.unpack_from(">I", fff, 0x14)[0] == 100
+    off, cnt = struct.unpack_from(">II", fff, 0x18)
+    recs = {}
+    for i in range(cnt):
+        typ, sub, ver, idx, roff, rlen = struct.unpack_from(">HHIIII", fff, off + i * 32)
+        recs[typ] = (sub, roff, rlen)
+    assert recs[1][0] == 3 and 0x20 in recs
+    sub, roff, rlen = recs[1]
+    assert fff[roff:roff + 2] == b"\x02\x00" and struct.unpack_from("<HH", fff, roff + 2) == (192, 256)
+    cnts, w, h = V.png_counts(fff[roff + 0x20:roff + rlen])
+    cam = fff[recs[0x20][1]:recs[0x20][1] + recs[0x20][2]]
+    assert struct.unpack_from("<f", cam, 0x20)[0] == 1.0 and struct.unpack_from("<f", cam, 0x24)[0] == 0.0, "E=1, OD=0"
+    assert struct.unpack_from("<f", cam, 0x58)[0] == struct.unpack("<f", struct.pack("<f", G.PR1))[0]
+    return [G.flir_temp(c) for c in cnts], segs
+
+
+def frame_plane(r, base):
+    return struct.unpack("<%dH" % (192 * 256), bytes(r.mu.mem_read(base + 0x1600, 192 * 256 * 2)))
+
+
+def s10():
+    print("[S9] radiometric JPEG (default format): DCIM/ET15C/IR_<NNNN>.jpg, FLIR structure, gallery + viewer, format setting, delete-all")
+    d, fat, cl = card_with_stock()
+    r = new_run("S9", d, bmp=False)
+    boot(r)
+    r.key(1, 0x01)                                         # photo
+    t0 = r.soc.t / T.HZ
+    r.run(lambda r: jpg_dir(d)[1].get("IR_0008.jpg", (0, 0, 0))[2] > 0, cap_s=t0 + 40)
+    f, ents = jpg_dir(d)
+    print("   IR_0008.jpg written after %.2f s of emulated time" % (r.soc.t / T.HZ - t0))
+    data = f.read_file(ents["IR_0008.jpg"])
+    temps, segs = jpg_plane_temps(data)
+    assert b"".join(segs[0xE2])[:6] == b"ET15C\0" and segs[0xFE], "private segment / comment"
+    ex = segs[0xE1][0]
+    assert ex[:6] == b"Exif\0\0" and b"FLIR-compatible ET15C" in ex
+    # the picture + the radiometry equal the frame the camera held
+    errs = []
+    for base in (0x80560000, 0x805A0000):
+        pl = frame_plane(r, base)
+        errs.append(max(abs(t - (m / 64.0 - 50.0)) for t, m in zip(temps, pl) if 1920 <= m <= 38400))
+    assert min(errs) < 0.05, errs
+    assert data[-2:] == b"\xff\xd9" and len(data) > 100000, len(data)
+    assert "ir8.bmp" not in read_pics(d, cl)[0]
+    assert F.check_fs(d)
+    print("   FLIR APP1 chunks -> FFF -> PNG counts -> FLIR formula = camera plane within %.4f C; E=1 OD=0 Planck tags; Exif model; %d bytes" %
+          (min(errs), len(data)))
+    # gallery + viewer read it (newest photo is selected)
+    tap(r, 0)                                              # settings
+    goto_row(r, 16)                                        # gallery
+    tapx(r, 3)
+    r.run_for(4.0)
+    tapx(r, 3, wait=1.5)                                 # open viewer
+    sh = T.sym(r.elf, "SH")
+    num, mx, mn, ctr = struct.unpack_from("<Iiii", bytes(r.mu.mem_read(sh, 16)))
+    meta_ok = r.mu.mem_read(sh + 30, 1)[0]
+    plane = struct.unpack("<%dH" % (192 * 256), bytes(r.mu.mem_read(sh + 32, 192 * 256 * 2)))
+    assert num == 8 and meta_ok == 1, (num, meta_ok)
+    d2 = max(abs(a - b) for a, b in zip(plane, frame_plane(r, 0x80560000)) if 1920 <= b <= 38400)
+    d3 = max(abs(a - b) for a, b in zip(plane, frame_plane(r, 0x805A0000)) if 1920 <= b <= 38400)
+    assert min(d2, d3) <= 4, (d2, d3)
+    print("   viewer loaded IR_0008.jpg: metadata ok, plane within %d module counts (1/64 K) of the camera frame" % min(d2, d3))
+    tapx(r, 0)                                      # back to the gallery
+    tapx(r, 0)                                      # settings
+    # format setting: BMP -> the next photo is a stock BMP, the numbers go on (9)
+    goto_row(r, 18)
+    tapx(r, 3)                                      # editor
+    tap(r, 2)                                       # next value: BMP
+    r.run_for(4.0)
+    ps = parse_settings(blk(d, LBA_A)) or parse_settings(blk(d, LBA_B))
+    assert ps and ps[1][34] == 1, "format setting not saved"
+    tapx(r, 0)                                      # done
+    tap(r, 3)                                       # back to live
+    r.run_for(0.5)
+    r.key(1, 0x01)
+    wait_file(r, d, cl, "ir9.bmp")
+    # delete all: both formats go, the note stays
+    tap(r, 0)
+    goto_row(r, 17)
+    tap(r, 0, wait=0.4)
+    tap(r, 0, wait=3.0)
+    ents, f = read_pics(d, cl)
+    assert not [n for n in ents if n.startswith("ir")], sorted(ents)
+    assert not jpg_dir(d)[1], jpg_dir(d)[1]
+    assert F.check_fs(d)
+    print("   format row -> BMP saved as ir9.bmp (numbers shared), delete-all removed BMP and JPEG, FS consistent")
+
+
 def main():
-    for f in (s1, s2, s3, s4, s5, s6, s7, s8):
-        f()
+    scen = {f.__name__: f for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10)}
+    for name in (sys.argv[1:] or list(scen)):
+        scen[name]()
     print("emu_store: ALL OK")
 
 

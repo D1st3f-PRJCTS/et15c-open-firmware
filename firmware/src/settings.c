@@ -30,6 +30,8 @@ void settings_sanitize(struct settings *s)
 {
 	if (s->usb_off > 1u)
 		s->usb_off = 0u;
+	if (s->photo_fmt > 1u)
+		s->photo_fmt = 0u;
 	if (!s->volume)
 		s->volume = 70u;
 	if (s->volume < 10u)

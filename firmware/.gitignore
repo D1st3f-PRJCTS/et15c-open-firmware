@@ -7,3 +7,11 @@ __pycache__/
 out/dbg_dryrun/
 out/*.txt
 out/msc_host_test
+out/*.img
+out/rjpg/
+out/rjpg_host_test
+out/install-kit/
+out/*.zip
+out/ui_host_test
+sdw/session/
+out/et15c-sd.img

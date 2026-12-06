@@ -14,8 +14,10 @@ static volatile uint32_t st_irqs, st_overrun, st_drops, st_errors, st_polled;   
 
 static void uart0_isr(void)
 {
-	uint32_t lsr = rd(UART0_BASE + UART_LSR);
+	uint32_t lsr;
 
+	(void)rd(UART0_BASE + UART_USR);                       /* L9: clears a DesignWare busy-detect interrupt, which would otherwise re-fire forever */
+	lsr = rd(UART0_BASE + UART_LSR);
 	st_irqs++;
 	if (lsr & 2u)
 		st_overrun++;                              /* the hardware FIFO overflowed: bytes (frames) were lost */
@@ -107,13 +109,19 @@ int uart0_getc(uint8_t *out)
 		rx_tail = (rx_tail + 1u) & (UART0_RX_RING_SIZE - 1u);
 		return 1;
 	}
-	/* Polling fallback if IRQ has not yet drained LSR */
-	if (rd(UART0_BASE + UART_LSR) & 1u) {
-		*out = (uint8_t)rd(UART0_BASE + UART_RBR_THR_DLL);
-		st_polled++;                                  /* picked up before the interrupt ran */
-		return 1;
+	/* Polling fallback if IRQ has not yet drained LSR - with IRQs masked, so the ISR cannot drain the FIFO between the LSR test and the read (L10) */
+	{
+		uint32_t cpsr, got = 0u;
+
+		__asm__ volatile("mrs %0, cpsr\n\torr r1, %0, #0x80\n\tmsr cpsr_c, r1" : "=&r"(cpsr) : : "r1", "memory");
+		if (rd(UART0_BASE + UART_LSR) & 1u) {
+			*out = (uint8_t)rd(UART0_BASE + UART_RBR_THR_DLL);
+			st_polled++;                                  /* picked up before the interrupt ran */
+			got = 1u;
+		}
+		__asm__ volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
+		return (int)got;
 	}
-	return 0;
 }
 
 void uart1_init_tx(uint32_t baud)
@@ -145,7 +153,9 @@ void uart1_putc(char c)
 {
 	if (c == '\n')
 		uart1_putc('\r');
-	while (!(rd(UART1_BASE + UART_USR) & 0x02u))
+	uint32_t n = 200000u;               /* bounded */
+
+	while (!(rd(UART1_BASE + UART_USR) & 0x02u) && --n)
 		;
 	wr(UART1_BASE + UART_RBR_THR_DLL, (uint8_t)c);
 }

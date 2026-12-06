@@ -47,6 +47,21 @@ void spi1_init(void)
 	wr(SPI1_FSR, rd(SPI1_FSR) | 0x80408040u);
 }
 
+/* M14: after a timeout the exchange may still be set up (XCH) and stale bytes sit in the FIFOs: soft reset, same register set-up as spi1_init
+ * (the clock divider survives the reset like in init), chip select released */
+static void spi1_recover(void)
+{
+	uint32_t k = 100000u;
+
+	wr(SPI1_GCR, rd(SPI1_GCR) | 0x80000083u);
+	while ((rd(SPI1_GCR) & (1u << 31)) && --k)
+		;
+	wr(SPI1_TCR, rd(SPI1_TCR) | 0x2047u);
+	wr(SPI1_FCR, rd(SPI1_FCR) | 0x80008008u);
+	wr(SPI1_FSR, rd(SPI1_FSR) | 0x80408040u);
+	wr(SPI1_TCR, (rd(SPI1_TCR) & ~0xB0u) | 0x80u);
+}
+
 void spi1_cs_low(void)
 {
 	wr(SPI1_TCR, rd(SPI1_TCR) & ~0xB0u);
@@ -81,6 +96,13 @@ static void diag_capture(uint32_t stage)
 int spi1_tx_pio(const uint8_t *tx, uint32_t len)
 {
 	uint32_t off = 0u;
+	{                                                    /* start from clean FIFOs */
+		uint32_t n = 100000u;
+
+		wr(SPI1_FCR, rd(SPI1_FCR) | (1u << 15) | (1u << 31));
+		while ((rd(SPI1_FCR) & ((1u << 15) | (1u << 31))) && --n)
+			;
+	}
 	while (off < len) {
 		uint32_t chunk = len - off;
 		uint32_t i, t0;
@@ -98,6 +120,7 @@ int spi1_tx_pio(const uint8_t *tx, uint32_t len)
 		while ((rd(SPI1_FSR) & 0xFFu) < chunk) {
 			if (((uint32_t)timer_ticks_24m() - t0) > 20u * 24000u) {
 				diag_capture(1u);
+				spi1_recover();
 				return -1;
 			}
 		}
@@ -144,6 +167,8 @@ void spi1_rx_dma_end(int ok)
 	wr(DMA_IRQ_PEND, 2u << 2);
 	dma_ndma_stop(1u);
 	wr(SPI1_FCR, rd(SPI1_FCR) & ~(1u << 8));
+	if (!ok)
+		spi1_recover();
 }
 
 int spi1_rx_dma(uint32_t dst_addr, uint32_t len, uint32_t timeout_ms)

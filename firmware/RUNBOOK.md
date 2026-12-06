@@ -1,42 +1,42 @@
-# ET15C — RUNBOOK: running Stage A and Milestone 2 over FEL (RAM only)
+# ET15C — RUNBOOK: запуск Stage A і Milestone 2 через FEL (лише RAM)
 
-All commands run **exclusively from SRAM and DRAM** via `sunxi-fel` (from PATH).
-There are no `spiflash-write` commands and nothing is written to SPI flash. The stock firmware on the W25Q32 is untouched:
-to return to stock, power the device off and remove the service microSD carrying `fel-sdboot.sunxi`.
+Усі команди виконують запуск **виключно з SRAM і DRAM** через `/home/d1st3f/et15c/sunxi-fel`.
+Команди `spiflash-write` / запис у SPI-флеш **відсутні**. Стокова прошивка на W25Q32 не змінюється:
+щоб повернутися до стоку, достатньо вимкнути прилад і вийняти сервісну microSD з `fel-sdboot.sunxi`.
 
-## 0. Host preparation (before connecting the device)
+## 0. Підготовка на ПК (перед підключенням приладу)
 
 ```sh
-cd firmware
+cd /home/d1st3f/et15c/fw
 ./tests/run_tests.sh
 ```
-Expected: `ALL M2 OFFLINE TESTS: PASS`, and these generated files:
-- `out/dram_init.bin` (2304 B, runs in SRAM at `0x8800`, result at `0xA000`)
-- `out/m2.bin` (~20.6 KB, linked for DRAM `0x80080000`)
-- `out/m2_demo.png` (offline render of the 2-layer DEBE composition)
+Очікувано: `ALL M2 OFFLINE TESTS: PASS`, згенеровані:
+- `out/dram_init.bin` (2304 Б, виконується в SRAM `0x8800`, результат `0xA000`)
+- `out/m2.bin` (~20,6 КБ, лінкується під DRAM `0x80080000`)
+- `out/m2_demo.png` (офлайн-рендер 2-шарової композиції DEBE)
 
-Session shorthand:
+Скорочення для сесії:
 ```sh
-F=sunxi-fel
+F=/home/d1st3f/et15c/sunxi-fel
 ```
 
 ---
 
-## Step 1. Check the FEL link
+## Крок 1. Перевірка FEL-зв’язку
 
-Insert the service microSD, power the device on with the Power button, wait ~1 s (until `fel-sdboot` enters FEL), and **after startup** connect USB-C with the plug in the working orientation (if the cable is plugged in before power-on, `sunxi-fel` sometimes gets `usb_bulk_send() ERROR -7`).
+Вставити сервісну microSD, увімкнути прилад кнопкою Power, почекати ~1 с (поки `fel-sdboot` увійде в FEL) і **після старту** підключити USB-C у робочому положенні штекера (якщо вставити кабель до увімкнення, `sunxi-fel` інколи отримує `usb_bulk_send() ERROR -7`).
 ```sh
 $F ver
 ```
-**Expected:** `AWUSBFEX soc=00001663(F1C100s) ...`
-**Otherwise:** check the cable/USB-C orientation, power, or the rule `/etc/udev/rules.d/50-allwinner-fel.rules`.
+**Очікувано:** `AWUSBFEX soc=00001663(F1C100s) ...`
+**Якщо ні:** перевірити кабель/орієнтацію USB-C, живлення або правило `/etc/udev/rules.d/50-allwinner-fel.rules`.
 
 ---
 
-## Step 2. Stage A — DRAM and clock init (SRAM `0x8800`)
+## Крок 2. Stage A — ініціалізація DRAM і тактування (SRAM `0x8800`)
 
-Stage A reproduces the exact sequence of the stock `boot0` (`0x1768` + `0x64c`):
-156 MHz DDR1 (PLL_DDR 312 MHz), CPU 408 MHz, AHB 204 MHz, APB 102 MHz, PLL_PERIPH 600 MHz.
+Stage A повторює точну послідовність стокового `boot0` (`0x1768` + `0x64c`):
+156 МГц DDR1 (PLL_DDR 312 МГц), CPU 408 МГц, AHB 204 МГц, APB 102 МГц, PLL_PERIPH 600 МГц.
 
 ```sh
 $F fill 0xA000 0x40 0xEE
@@ -47,7 +47,7 @@ sleep 0.3
 $F hexdump 0xA000 0x40
 ```
 
-**Expected in `hexdump 0xA000 0x40` (16 little-endian 32-bit words):**
+**Очікувано у `hexdump 0xA000 0x40` (16 little-endian 32-біт слів):**
 - `+0x00`: `44 52 41 4d` (`"DRAM"`)
 - `+0x04`: `01 00 00 00` (`status = 1`, OK)
 - `+0x08`: `20 00 00 00` (`size_mb = 32`)
@@ -57,14 +57,14 @@ $F hexdump 0xA000 0x40
 - `+0x18`: `10 00 00 00` (`bwidth = 16`)
 - `+0x1C`: `01 00 00 00` (`verify_ok = 1`)
 
-**On failure (`status != 1` or USB timeout on `exe`):**
-Do not proceed to step 3. Power-cycle to return to FEL and inspect the captured values at `0xA000..0xA03F`.
+**Якщо збій (`status != 1` або USB-таймаут на `exe`):**
+Не переходити до кроку 3. Вимкнути живлення, увімкнути знову для повернення в FEL і перевірити зняті значення `0xA000..0xA03F`.
 
 ---
 
-## Step 3. DRAM write/read test from the host (before running `m2`)
+## Крок 3. Тест запису/читання DRAM із хоста (до запуску `m2`)
 
-Verify that DRAM at `0x80080000` (code) and `0x80300000` (framebuffer) actually holds data and does not alias:
+Перевіряємо, що DRAM на `0x80080000` (код) і `0x80300000` (кадровий буфер) реально тримає дані і не аліаситься:
 
 ```sh
 $F writel 0x80080000 0x11223344
@@ -74,12 +74,12 @@ $F readl 0x80080000
 $F readl 0x80080004
 $F readl 0x80300000
 ```
-**Expected:** `0x11223344`, `0x55667788`, `0xAABBCCDD` respectively.
-**If zeros, `0xffffffff`, or the same value at different addresses are returned:** stop; DRAM was not initialized correctly.
+**Очікувано:** відповідно `0x11223344`, `0x55667788`, `0xAABBCCDD`.
+**Якщо повертаються нулі, `0xffffffff` або однакове значення на різних адресах:** зупинитися, DRAM не ініціалізувалася коректно.
 
 ---
 
-## Step 4. Load and run `m2` (DRAM `0x80080000`)
+## Крок 4. Завантаження і запуск `m2` (DRAM `0x80080000`)
 
 ```sh
 $F write 0x80080000 out/m2.bin
@@ -87,46 +87,46 @@ $F read 0x80080000 $(stat -c%s out/m2.bin) /tmp/m2_rb.bin && cmp /tmp/m2_rb.bin 
 $F exe 0x80080000
 ```
 
-**Expected:**
-1. `$F exe 0x80080000` **does not return to FEL**. This is normal: `m2` enters its main loop, installs vectors at `0x00000000`, and enables the MMU, display, TWI0/SPI1/DMA/DEFE and interrupts (including PE5 EINT IRQ 39).
-2. After ~0.6–0.8 s the backlight turns on (`PA2=1`), the thermal sensor is initialized via `TWI0 0x70`, and a live thermal image appears on screen (`DEFE` scaling `192x256 -> 320x427`) under a second, transparent UI layer (`DEBE_MODE=0x303`):
-   - top row: palette (`COLOR2` at start), range (`-20~150C`), emissivity (`E.95`), battery;
-   - center: crosshair + center temperature (`xx.xC`), plus `MAX` (red) and `MIN` (teal) crosshairs;
-   - bottom panel: `MAX`/`MIN`, `ET15C-M2 F:<frames> FPS:<fps> <ui_us>us`, `KEY:... LED:... ERR:...`.
-3. Button controls in `m2`:
-   - `RIGHT` (`0x20`) / `LEFT` (`0x10`) — switch thermal palette (15 palettes `0..14` via `TWI0 78/20`);
-   - `UP` (`0x01`) — switch range (`-20~150C` / `100~550C` / `AUTO` via `TWI0 7D/05`);
-   - hold `DOWN` (`0x02`) — flashlight on/off (`AT32 0x22`);
-   - hold `POWER` (`0x40`) — turns off the backlight and sends `0x21(00)` to power the device off.
-4. With a USB-UART adapter on `PA3` (`460800 8N1`), `[ET15C-M2] boot OK` appears.
+**Очікувано:**
+1. Команда `$F exe 0x80080000` **не повертається в FEL** — це нормально, бо `m2` заходить у головний цикл, встановлює вектори в `0x00000000` та вмикає MMU, екран, TWI0/SPI1/DMA/DEFE та переривання (включно з PE5 EINT IRQ 39).
+2. Через ~0,6–0,8 с засвічується підсвітка (`PA2=1`), ініціалізується тепловий сенсор через `TWI0 0x70`, а на екрані з’являється живе тепловізійне зображення (`DEFE` масштабування `192x256 -> 320x427`) поверх 2-го прозорого UI-шару (`DEBE_MODE=0x303`):
+   - верхній рядок: палітра (`COLOR2` старт), діапазон (`-20~150C`), емісивність (`E.95`), батарея;
+   - центр: перехрестя + температура центра (`xx.xC`), а також перехрестя `MAX` (червоне) і `MIN` (бірюзове);
+   - нижня панель: `MAX`/`MIN`, `ET15C-M2 F:<кадри> FPS:<fps> <ui_us>us`, `KEY:... LED:... ERR:...`.
+3. Керування кнопками в `m2`:
+   - `RIGHT` (`0x20`) / `LEFT` (`0x10`) — перемикання тепловізійної палітри (15 палітр `0..14` через `TWI0 78/20`);
+   - `UP` (`0x01`) — перемикання діапазону (`-20~150C` / `100~550C` / `AUTO` через `TWI0 7D/05`);
+   - утримання `DOWN` (`0x02`) — увімкнення/вимкнення ліхтарика (`AT32 0x22`);
+   - утримання `POWER` (`0x40`) — гасить підсвітку й надсилає `0x21(00)` для вимкнення приладу.
+4. За наявності USB-UART адаптера на `PA3` (`460800 8N1`) з’являється `[ET15C-M2] boot OK`.
 
-**If the screen is black / hung:**
-1. Check power and backlight (is the backlight active-low? See the risks below).
-2. Power off with a long press of the power button (or by removing the battery / unplugging USB), then power on again: the device returns to FEL (with the card) or to stock (without it).
-
----
-
-## Risk list (Stage 1)
-
-1. **Screen and TCON0 timings:** wrong RGB timings or init sequence briefly give a black/white screen or a shifted image, but **do not damage the panel in hardware**; the panel supply is standard. The SPI commands (`0x80007964`) and TCON0 were compared byte-for-byte against stock.
-2. **`PA2` backlight polarity:** per the stock code, `PA2=1` turns the backlight on (identically in the bootloader and in the application's PWM0 `0x01C21000`). If the backlight were inverted on this board revision, it would stay dark at `PA2=1` (no hardware risk).
-3. **AT32 in the FEL state:** the stock bootloader sends `0x25(1)` and `0x21(1)` right after start, and `m1` does the same ~0.5 s after launch (after LCD init). If the AT32 has an internal timeout counted from power-on, a long pause between `Stage A` and `m1` may make it cut power. In that case run `Stage A` and `m1` as one chain without a pause, or check this first.
-4. **`USB` switching after `exe 0x80080000`:** `m1` sets the ARM vectors at `0x00000000` (SRAM), which overwrites the BROM FEL vectors until the next power cycle. This is safe (BROM is in mask ROM; everything is restored after power-off/on).
-5. **UART1 TX (`PA3`) and `PA2`:** in stock, the console setup also switched `PA2` to UART1-RX, breaking the backlight; `m1` configures **only `PA3`** (TX) and leaves `PA2` alone. If `ENABLE_UART1_CONSOLE` is not needed, remove it with a single flag in the `Makefile`.
-6. **Watchdog:** `m1` disables the WDT at start (`WDT_MODE = 0`) to avoid sudden resets during testing. On power-off (`at32_power_off`) it is enabled as a fallback reboot mechanism in case the AT32 does not cut power.
-7. **Not verified on real hardware:** all checks were done in Unicorn (`UC_CPU_ARM_926`) with a peripheral model. The first run on the board must be supervised.
+**Якщо екран чорний / завис:**
+1. Перевірити живлення та підсвітку (можливо, підсвітка active-low? Див. ризики нижче).
+2. Вимкнути прилад довгим затисканням кнопки живлення (або вийманням акумулятора / відключенням USB), знову увімкнути — повернеться у FEL (з картою) або в сток (без карти).
 
 ---
 
-## m3 — launch from USB (FEL) and the thermal module
+## Чесний список ризиків (Етап 1)
 
-`out/m3.bin` = m2 + the stock AT32 "handshake" (sequence and payloads from `dbg/dbg_at32.c`, verified on hardware) + module launch + I2C via **GPIO bit-bang** (port of the `dbg/dbg_i2c.c` engine: ≈50 kHz, tolerates SCL stretching up to 100 ms, honest NACKs, does not start on a busy bus; recovery is only 9 SCL clocks + STOP, no TWI0). Hardware TWI0 remains behind a flag: `make m3hw`.
+1. **Екран і таймінги TCON0:** неправильні таймінги RGB або послідовність ініціалізації на короткий час дають чорний/білий екран або зміщене зображення, але **апаратно панель не пошкоджують**; живлення матриці стандартне. Команди SPI (`0x80007964`) і TCON0 звірені зі стоком байт-у-байт.
+2. **Полярність підсвітки `PA2`:** за стоковим кодом `PA2=1` вмикає підсвітку (однаково в bootloader і PWM0 `0x01C21000` застосунку). Якби на цій ревізії плати підсвітка була інвертована, при `PA2=1` вона була б темною (ризику для заліза немає).
+3. **AT32 у стані FEL:** стоковий bootloader надсилає `0x25(1)` і `0x21(1)` одразу після старту, а `m1` робить те саме через ~0,5 с після запуску (після ініціалізації LCD). Якщо AT32 має внутрішній таймаут від моменту ввімкнення, при довгій паузі між `Stage A` і `m1` він може вимкнути живлення — тоді `Stage A` і `m1` варто запускати одним ланцюжком без паузи, або спершу перевірити.
+4. **Перемикання `USB` після `exe 0x80080000`:** `m1` встановлює ARM-вектори в `0x00000000` (SRAM), що затирає BROM FEL-вектори до наступного скидання живлення. Це безпечно (BROM — у масці ROM, після вимкнення/увімкнення все відновлюється).
+5. **UART1 TX (`PA3`) і `PA2`:** у стоку налаштування консолі перемикало і `PA2` на UART1-RX, ламаючи підсвітку; `m1` налаштовує **лише `PA3`** (TX), не чіпаючи `PA2`. Якщо `ENABLE_UART1_CONSOLE` не потрібен — прибирається одним прапорцем у `Makefile`.
+6. **Watchdog:** у `m1` WDT вимкнений на старті (`WDT_MODE = 0`), щоб не було раптових ресетів під час тестування. При вимкненні (`at32_power_off`) він вмикається як резервний механізм перезавантаження, якщо AT32 не зніме живлення.
+7. **Не перевірено на реальному залізі:** уся перевірка виконана в Unicorn (`UC_CPU_ARM_926`) з моделлю периферії. Перший запуск на платі — під твоїм наглядом.
 
-Build/tests: `./tests/run_tests.sh` (also builds `out/m3.bin`).
+---
 
-FEL commands are the same as steps 1–3 for m2 (Stage A, DRAM check); step 4 uses a different file:
+## m3 — запуск з USB (FEL) і тепловізійний модуль
+
+`out/m3.bin` = m2 + стокове «рукостискання» з AT32 (послідовність і payload'и з `dbg/dbg_at32.c`, перевірені на залізі) + запуск модуля + I2C через **GPIO bit-bang** (порт движка `dbg/dbg_i2c.c`: ≈50 кГц, толерантний до розтягування SCL до 100 мс, чесні NACK, не стартує на зайнятій шині; відновлення — лише 9 тактів SCL + STOP, без TWI0). Апаратний TWI0 лишився за прапорцем: `make m3hw`.
+
+Збірка/тести: `./tests/run_tests.sh` (збирає і `out/m3.bin`).
+
+Команди FEL — ті самі, що кроки 1–3 для m2 (Stage A, перевірка DRAM), а крок 4 з іншим файлом:
 ```sh
-F=sunxi-fel
+F=/home/d1st3f/et15c/sunxi-fel
 $F ver
 $F fill 0xA000 0x40 0xEE
 $F write 0x8800 out/dram_init.bin
@@ -135,32 +135,32 @@ $F write 0x80080000 out/m3.bin
 $F read 0x80080000 $(stat -c%s out/m3.bin) /tmp/m3_rb.bin && cmp /tmp/m3_rb.bin out/m3.bin && echo M3_READBACK_OK
 $F exe 0x80080000
 ```
-On-screen output (large text, refreshed ~5 times/s):
-1. `HANDSHAKE` → `BOOT REASON` (up to 0.5 s) → `LAUNCHING` → `WAIT PE5` (edges must appear on PE5) → `SETTLING` (1 s) → `I2C INIT` (step `n/19`) → `WAIT FRAME` and the live image. **Holding Power is not needed** (the stock handshake powers the module itself).
-2. **Fallback mode:** if PE5 stays silent 3 s after launch, a yellow `HOLD POWER` bar ("PRESS+HOLD POWER") appears. Hold Power for ≥ 0.3 s and the launch is retried. This hold does not count as a power-off gesture (the gesture works only after release + 1.5 s).
-3. Status lines: `AT32 S=xx USB|BAT`, `BR=<0x23|NONE> HS=ssss` (replies 0x16/0x12/0x14/0x26), `LAUNCH DONE`, `PE5 <edges/s> N=<total>`, `I2C STEP n/19 An`, `STAT=<code bb: 0 ok,1 bus busy,2 SCL stuck,3 address NACK,4 data NACK,5 SDA> F=<phase: 1 start,2 address,3 write,4 read> TMO`, `ERR= REC= L=` (L = SCL levels <<1|SDA), `ID:` (module string, on two lines), `E5= FR= D=`.
-   If the module does not answer on I2C, a red `NO I2C ANSWER` bar appears; the **OK** button repeats the init.
-4. Controls after the first frame appears are the same as in m2.
+Що буде на екрані (великий текст, оновлюється ~5 разів/с):
+1. `HANDSHAKE` → `BOOT REASON` (до 0,5 с) → `LAUNCHING` → `WAIT PE5` (на PE5 мають з'явитись перепади) → `SETTLING` (1 с) → `I2C INIT` (крок `n/19`) → `WAIT FRAME` і живе зображення. **Power утримувати не треба** (стокове рукостискання саме вмикає модуль).
+2. **Запасний режим:** якщо за 3 с після запуску PE5 мовчить — з'являється жовта смуга `HOLD POWER` («PRESS+HOLD POWER»). Тримай Power ≥ 0,3 с — запуск повторюється. Це утримання не вважається жестом вимкнення (жест працює лише після відпускання + 1,5 с).
+3. Рядки статусу: `AT32 S=xx USB|BAT`, `BR=<0x23|NONE> HS=ssss` (відповіді 0x16/0x12/0x14/0x26), `LAUNCH DONE`, `PE5 <перепадів/с> N=<усього>`, `I2C STEP n/19 An`, `STAT=<код bb: 0 ok,1 шина зайнята,2 SCL завис,3 NACK адреси,4 NACK даних,5 SDA> F=<фаза: 1 start,2 адреса,3 запис,4 читання> TMO`, `ERR= REC= L=` (L = рівні SCL<<1|SDA), `ID:` (рядок модуля у двох рядках), `E5= FR= D=`.
+   Якщо модуль не відповів на I2C — червона смуга `NO I2C ANSWER`; кнопка **OK** повторює ініціалізацію.
+4. Керування після появи кадру — як у m2.
 
-Verified offline only (Unicorn, `tests/emu_m3.py`, including a bit-level I2C slave model with 22 ms SCL stretching on a 44-byte read).
+Перевірено лише офлайн (Unicorn, `tests/emu_m3.py`, включно з бітовою моделлю I2C-ведомого з розтягуванням SCL 22 мс на 44-байтовому читанні).
 
-## m3 as an OS (engine + services) — installing from SD
+## m3 як ОС (engine + services) — встановлення з SD
 
-Build: `make spl app` → `out/spl.sunxi`, `out/m3.app` (≈62 KB, LBA 65.., host-tool limit 1975 blocks, LBA 2040..2047 reserved for settings). Write to the card as before (`sdw/sdw.py`, OK+Power → FEL). Card layout: FAT32 partition from LBA 2048; photos in `PicS61234/ir<N>.bmp` (same format as stock, number = highest + 1, never overwritten); settings in two blocks, LBA 2044/2046 (CRC, the older copy is overwritten).
+Збірка: `make spl app` → `out/spl.sunxi`, `out/m3.app` (≈62 КБ, LBA 65.., ліміт хост-інструментів 1975 блоків, LBA 2040..2047 зарезервовано під налаштування). Запис на картку як раніше (`sdw/sdw.py`, OK+Power → FEL). Картка: розділ FAT32 з LBA 2048; фото — `PicS61234/ir<N>.bmp` (формат як у стоку, номер = найбільший+1, ніколи не перезаписується); налаштування — два блоки LBA 2044/2046 (CRC, перезаписується старіша копія).
 
-Buttons (confirmed by the owner, left to right): MENU = OK (0x04), MARK/REMOVE = UP (0x01), HOLD (flashlight icon) = DOWN (0x02), SAVE = BACK (0x08); 0x10/0x20 are the side buttons (palette −/+ on live, −/+ in editors, ◀/▶ in the gallery). The cell → code mapping is **a single `ui_keymap` table in `src/ui_scr.c`**. The labels on each screen describe the button below them.
-Live: [Menu | hold: points] [Snapshot | hold: erase] [Pause | hold: flashlight] [Palette | hold: range]; for 2 s after a capture the "Snapshot" cell = "Gallery"; during an alarm "Pause" = "Silence"; with a PC connected for 5 s "Pause" = "USB drive". Lists/menus: MENU "Select", MARK ▲, HOLD ▼, SAVE "Back" (long SAVE in Settings — diagnostics; button test — Settings → About device). Editors: MENU "Done", MARK −, HOLD +, SAVE "Back" (long −/+ = previous/next preset). Palette: MENU "Done", MARK ◀, HOLD ▶, SAVE "Back". Gallery: MENU "Open" (long: delete), MARK ◀, HOLD ▶, SAVE "Back". "Delete all snapshots" erases only ir*.bmp files.
-The IBM Plex Sans font (OFL, `assets/fonts`) → `src/font_data.c` is generated by `tools/mkfont.py` (needs Pillow; the generated file is in git). All strings (UA + EN) are in `src/strings.def`; default language is UA. Rendering: `src/gfx.c` (AA rectangles, A4 glyphs, redraw of changed regions only), screens: `src/ui_scr.c`. Preview without hardware: `tests/emu_ui.py` → `out/ui_*.png`.
-Known deviations from the design board: palette colors are approximated (not captured from the module), "Calibration" is a dim without blur, battery % = level·20, only Regular/SemiBold font weights, small 11 px labels instead of 10.
-Sleep: the backlight turns off after the set time (the first key press only wakes it), auto power-off is a clean `0x21(00)`. Temperature alarm: the AT32 LED blinks (0x22). Sound is not implemented (see sec_lcd_sd_cfg_boot.md §5.3). The CPU stays at 408 MHz.
-Tests: `./tests/run_tests.sh` (emu_m3: engine, emu_store: SD/FAT/settings/photos/gallery/sleep on a card model + FAT32 image).
+Кнопки (підтверджено власником, зліва направо): MENU = OK (0x04), MARK/REMOVE = UP (0x01), HOLD (іконка ліхтаря) = DOWN (0x02), SAVE = BACK (0x08); 0x10/0x20 — бічні кнопки (палітра −/+ на live, −/+ у редакторах, ◀/▶ у галереї). Відповідність клітинка → код — **одна таблиця `ui_keymap` у `src/ui_scr.c`**. Підписи кожного екрана описують кнопку під ними.
+Live: [Меню | утр.: точки] [Знімок | утр.: стерти] [Пауза | утр.: ліхтар] [Палітра | утр.: діапазон]; після зйомки 2 с клітинка «Знімок» = «Галерея»; при тривозі «Пауза» = «Тиша»; при підключеному ПК 5 с «Пауза» = «USB-диск». Списки/меню: MENU «Обрати», MARK ▲, HOLD ▼, SAVE «Назад» (довге SAVE у Налаштуваннях — діагностика; тест кнопок — Налаштування → Про пристрій). Редактори: MENU «Готово», MARK −, HOLD +, SAVE «Назад» (довге −/+ = попередній/наступний пресет). Палітра: MENU «Готово», MARK ◀, HOLD ▶, SAVE «Назад». Галерея: MENU «Відкрити» (довге: видалити), MARK ◀, HOLD ▶, SAVE «Назад». «Видалити всі знімки» лише стирає файли ir*.bmp.
+Шрифт IBM Plex Sans (OFL, `assets/fonts`) → `src/font_data.c` генерує `tools/mkfont.py` (потрібен Pillow; згенерований файл у git). Усі рядки (UA + EN) у `src/strings.def`; мова за замовчуванням UA. Рендер: `src/gfx.c` (AA-прямокутники, глифи A4, повторне малювання лише змінених областей), екрани: `src/ui_scr.c`. Огляд без заліза: `tests/emu_ui.py` → `out/ui_*.png`.
+Відомі відхилення від борду: кольори палітр наближені (не зняті з модуля), «Калібрування» — затемнення без розмиття, % батареї = рівень·20, ваги шрифту лише Regular/SemiBold, дрібні підписи 11 px замість 10.
+Сон: підсвітка гасне через заданий час (перша клавіша лише будить), автовимкнення — чисте `0x21(00)`. Тривога по температурі: блимає світлодіод AT32 (0x22). Звук не реалізовано (див. sec_lcd_sd_cfg_boot.md §5.3). CPU лишається 408 МГц.
+Тести: `./tests/run_tests.sh` (emu_m3: двигун, emu_store: SD/FAT/налаштування/фото/галерея/сон на моделі картки + FAT32-образ).
 
-## Sound, USB drive, palettes, clock (verified offline only)
+## Звук, USB-диск, палітри, годинник (перевірено лише офлайн)
 
-**Sound** (`src/snd.c`): synthesized, 16 kHz/16-bit/mono, NDMA ch0 → codec DAC FIFO (ch1 is the camera; ch0 config = `0x12C0111`, as in stock), PD0 = amplifier. Sounds: key click (20 ms), "shutter" on capture, greeting at startup (≈1.2 s after boot), power-off, alarm (2 kHz, 2 beeps / 0.5 s, repeats while the alarm is active; "Silence" mutes it). Settings: "Sound" (on/off) and "Volume" (10–100 %, stock formula 0.42·v+21 in DAC_ACTL[5:0]). PD0 polarity and the full stock gain chain are [G], not verified on hardware.
+**Звук** (`src/snd.c`): синтезований, 16 кГц/16 біт/моно, NDMA ch0 → DAC FIFO кодека (ch1 — камера; конфіг ch0 = `0x12C0111`, як у стоку), PD0 = підсилювач. Звуки: клік клавіші (20 мс), «затвор» при знімку, вітання при старті (≈1,2 с після завантаження), вимкнення, тривога (2 кГц, 2 гудки / 0,5 с, повторюється поки тривога; «Тиша» глушить). Налаштування «Звук» (вкл/викл) і «Гучність» (10–100 %, формула стоку 0,42·v+21 у DAC_ACTL[5:0]). Полярність PD0 і повний ланцюг підсилення стоку — [G], на залізі не перевірено.
 
-**USB drive** (`src/msc.c` — BOT/SCSI, `src/musb.c` — MUSB controller in device mode, polled; registers per u-boot `musb-new/sunxi.c`/`musb_regs.h`, PHY per `phy-sun4i-usb.c`). Condition: the AT32 reports a connected cable (status bit 5), the "USB drive" setting is on, and a card is present. The device enables MUSB for ≈2.5 s; if the host resets the bus, the camera is paused, the "USB drive" screen is shown, and the card belongs to the computer (FAT partition only: first MBR entry, never LBA 0..2047, so SPL/app/settings are inaccessible). Exit: cable removed (2 s), "Exit", or eject from the computer; FatFs is remounted. Capture is blocked in this mode. Tests: `tests/msc_host_test.c` (BOT/SCSI with a fake transport), `tests/emu_usb.py` (firmware + MUSB register model + scripted host). **Not verified**: behavior of the real controller/PHY, cable detection (AT32 flag instead of VBUS), compatibility with Linux/Windows hosts.
+**USB-диск** (`src/msc.c` — BOT/SCSI, `src/musb.c` — контролер MUSB у режимі device, поллінг; регістри за u-boot `musb-new/sunxi.c`/`musb_regs.h`, PHY за `phy-sun4i-usb.c`). Умова: AT32 показує підключений кабель (біт 5 статусу), налаштування «USB-диск» увімкнене, картка є. Прилад вмикає MUSB на ≈2,5 с; якщо хост скинув шину — камера ставиться на паузу, показується екран «USB-диск», картка належить комп'ютеру (лише FAT-розділ: перший запис MBR, ніколи LBA 0..2047, тобто SPL/застосунок/налаштування недоступні). Вихід: кабель прибрано (2 с), «Вийти», або eject з комп'ютера; FatFs перемонтується. Зйомка в цьому режимі заблокована. Тест: `tests/msc_host_test.c` (BOT/SCSI з фейковим транспортом), `tests/emu_usb.py` (прошивка + модель регістрів MUSB + скриптований хост). **Не перевірено**: поведінка реального контролера/PHY, детектування кабелю (AT32-прапорець замість VBUS), сумісність з Linux/Windows-хостами.
 
-**Palettes**: `dbg/dbg.py sensorinit` → `dbg/dbg.py palcap` (for each index 78/20 + a frame in `frame_palNN.bin`, scene with a wide temperature spread) → `python3 tools/palextract.py <session directory>` writes `src/palette_lut.c` (64 colors/palette; blurry frames are rejected) → rebuild; without the LUT, approximations are used.
+**Палітри**: `./dbg.py sensorinit` → `./dbg.py palcap` (для кожного індексу 78/20 + кадр у `frame_palNN.bin`, сцена з великим розкидом температур) → `python3 tools/palextract.py <каталог сесії>` пише `src/palette_lut.c` (64 кольори/палітра; нечіткі кадри відхиляються) → перезбірка; без LUT працюють апроксимації.
 
-**Clock**: the RTC lives in the AT32 (0x13 → reply 0x03, write 0x24). The firmware reads it at startup and the clock then runs from uptime; the "Date and time" editor writes 0x24. If the reply is implausible, snapshots are stamped with a counter (no date is invented).
+**Годинник**: RTC живе в AT32 (0x13 → відповідь 0x03, запис 0x24). Прошивка читає його при старті, годинник іде від аптайму; редактор «Дата і час» пише 0x24. Якщо відповідь неправдоподібна, знімки штампуються лічильником (дата не вигадується).

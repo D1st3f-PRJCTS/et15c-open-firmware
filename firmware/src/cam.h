@@ -4,7 +4,7 @@
 /* Thermal module engine (m3 application): interrupt-driven frame capture (PE5 strobe -> SPI1/NDMA),
  * DEFE conversion from the TCON VBlank ISR, and an asynchronous, bounded command executor for the module's
  * I2C protocol (bit-bang, fw/src/i2cbb.c). Nothing here blocks the main loop for more than one I2C
- * transaction (a few ms; bounded by the 300 ms stretch timeout); frames never wait for the main loop. */
+ * transaction (a few ms; at worst 3 x 150 ms of clock stretching once the start-up script is done, 3 x 1 s during it); frames never wait for the main loop. */
 
 #include <stdint.h>
 

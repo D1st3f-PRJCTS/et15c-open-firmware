@@ -9,7 +9,8 @@
  *     4. listen 300 ms for the FEL-escape key (hold OK = key frame with button mask 0x04)
  *     5. SD init (CMD0/8/ACMD41/2/3/9/7/16, 400 kHz -> 12 MHz), header at LBA 64, payload at LBA 65..
  *     6. header + payload CRC32, range checks, jump to the entry
- *   Any failure (and the FEL key) returns 0 -> BROM FEL routine (start.S), error code in the results block.
+ *   The FEL key returns 0 -> BROM FEL routine (start.S), error code in the results block. Any failure WITHOUT the key switches the camera off (0x21(00) x3, like the OS):
+ *   the handshake latched the power, a user must not be left with a dead-looking camera in FEL.
  *
  * Results block (SRAM 0xAC00, 0x880 bytes) = sdboot's `struct res` (same offsets, so
  * sdboot/read_result.py decodes the AT32 part) with the SPL fields in the formerly reserved 0x120..0x17F:
@@ -742,6 +743,17 @@ u32 spl_main(u32 e_sp, u32 e_lr)
 to_fel:
 	R->status = 2u;
 	R->t_total = now();
+	if (!C.fel_key) {                                     /* R2: a normal user never sits in FEL with the power latched (0x21(01) went out in the handshake):
+	                                                       * the camera switches itself off like the OS does; FEL stays for the OK key (a developer) */
+		static const u8 zero1[1] = { 0 };
+		for (i = 0; i < 3u; i++) {
+			tx_frame(0x21u, zero1, 1);
+			delay_ms(20);
+		}
+		delay_ms(300);
+		for (;;)
+			;
+	}
 	wr(TMR2_CTRL, 0u);
 	wr(TMR2_INTV, t_intv);
 	wr(TMR2_CTRL, t_ctrl & ~1u);

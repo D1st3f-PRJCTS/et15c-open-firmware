@@ -53,7 +53,7 @@ def make_frame(spread=True, seed=1):
             u = (ys[0][1] + ys[1][1]) / 2
             v = (ys[0][2] + ys[1][2]) / 2
             o = P.YUV + y * 384 + x * 2
-            buf[o:o + 4] = bytes([int(round(ys[0][0])), int(round(u)), int(round(ys[1][0])), int(round(v))])
+            buf[o:o + 4] = bytes([int(round(ys[0][0])), int(round(v)), int(round(ys[1][0])), int(round(u))])
     return bytes(buf)
 
 

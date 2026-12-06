@@ -19,8 +19,10 @@ void ui_raw_key(uint16_t code);           /* every key frame, for the button tes
 void ui_open_debug(void);
 void ui_open_btest(void);
 int ui_frame(uint32_t now_ms);            /* builds the components, renders what changed (self-throttling); 1 = ran */
-void ui_toast_saved(uint32_t num);
+void ui_toast_saved(uint32_t num, uint32_t fmt);     /* fmt 0 = IR_<NNNN>.jpg, 1 = ir<N>.bmp */
 void ui_toast_error(uint32_t title_id, uint32_t sub_id);
+void ui_charge_screen(uint32_t level, int charging);   /* "charging" plate of the charge-only start (boot reason: charger / USB) */
+void ui_card_prep_screen(uint32_t secs);   /* plate "preparing the card" with the seconds so far (first-boot expand) */
 void ui_power_off_screen(void);           /* draws "power off" immediately */
 void ui_wake(void);                       /* screen woke from sleep */
 void ui_usb_enter(void);                  /* a USB mass-storage session started / ended: switch to / from the USB screen */

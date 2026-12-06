@@ -36,6 +36,7 @@ const volatile uint32_t cam_layout[4] = {
 static volatile uint8_t cap_state;    /* 0 idle, 1 SPI/NDMA payload running */
 static volatile uint8_t disp_pending;
 static uint8_t cap_idx, disp_idx, defe_idx;
+static volatile uint8_t pub_idx = 0xFFu;   /* raw buffer of the PUBLISHED frame (cam.pub): never captured into, so photo, markers and the learner always see an intact frame */
 static volatile uint8_t defe_active;
 static uint32_t cap_t0_ticks, cap_t0_ms, defe_t0_ms, defe_dst;
 static uint32_t warm_left = WARM_FRAMES;
@@ -52,7 +53,7 @@ static uint32_t fps_t0_ms, fps_frames0, fps_strobes0;
 
 static uint32_t raw_addr(uint32_t idx)
 {
-	return idx ? RAW_FRAME1_ADDR : RAW_FRAME0_ADDR;
+	return idx == 2u ? RAW_FRAME2_ADDR : idx ? RAW_FRAME1_ADDR : RAW_FRAME0_ADDR;
 }
 
 static uint32_t ticks(void)
@@ -269,12 +270,20 @@ static void pe5_isr(void)
 	if (cap_state || cam.paused || !cam.armed || cap_hold || cur_valid) {
 		cam.skipped++;
 	} else {
-		cap_idx ^= 1u;
-		if ((disp_pending && cap_idx == disp_idx) || (defe_active && cap_idx == defe_idx))
-			cap_idx ^= 1u;
-		if ((disp_pending && cap_idx == disp_idx) || (defe_active && cap_idx == defe_idx)) {
-			cam.skipped++;                             /* both buffers busy */
+		uint32_t k, c = cap_idx, pick = 3u;
+
+		for (k = 1u; k <= 3u; k++) {                    /* next buffer that is neither waiting for DEFE, in DEFE, nor the published frame */
+			uint32_t cand = (c + k) % 3u;
+
+			if ((disp_pending && cand == disp_idx) || (defe_active && cand == defe_idx) || cand == pub_idx)
+				continue;
+			pick = cand;
+			break;
+		}
+		if (pick == 3u) {
+			cam.skipped++;                             /* all three buffers busy */
 		} else {
+			cap_idx = (uint8_t)pick;
 			spi1_cs_low();
 			if (spi1_tx_pio(cmd_e1, sizeof(cmd_e1)) < 0) {
 				spi1_cs_high();
@@ -321,6 +330,7 @@ static void vblank_isr(void)
 			fb_therm_swap();
 			pub_seq++;
 			cam.pub = defe_snap;
+			pub_idx = defe_idx;                        /* from now on this buffer is protected; the previous published one is free */
 			pub_seq++;
 			cam.pub_valid = 1u;
 			cam.frames++;
@@ -352,7 +362,9 @@ int cam_get_pub(struct cam_pub *out)
 	uint32_t a, b, k;
 	for (k = 0; k < 4u; k++) {
 		a = pub_seq;
+		__asm__ volatile("" ::: "memory");              /* L1: the copy must happen between the two sequence reads */
 		*out = cam.pub;
+		__asm__ volatile("" ::: "memory");
 		b = pub_seq;
 		if (a == b && !(a & 1u))
 			return cam.pub_valid;
@@ -365,7 +377,7 @@ void cam_video_pause(int on)
 	if (on) {
 		uint32_t t0 = timer_ms();
 		cam.paused = 1u;
-		while ((cap_state || defe_active) && (timer_ms() - t0) < 60u)
+		while (cap_state && (timer_ms() - t0) < 60u)       /* a DEFE run in flight is harmless: it only reads a protected buffer */
 			;
 		if (cap_state) {                                /* abort a running capture */
 			spi1_rx_dma_end(0);
@@ -594,11 +606,14 @@ static void enqueue_user(uint8_t cls, uint8_t sub, uint8_t len, uint8_t d0, uint
 }
 
 static const uint8_t range_code[3] = { 4u, 2u, 3u };
+static struct cam_cfg script_cfg;                  /* the settings the start-up script sent (a change during the script is re-sent at its end) */
 
 void cam_script_start(void)
 {
 	const struct cam_cfg *g = &cam.cfg;
 	uint32_t i;
+
+	script_cfg = *g;
 
 	for (i = 0; i < 24u; i++) {
 		cam.cmd_result[i] = 0u;
@@ -665,6 +680,20 @@ void cam_set_comp(int16_t comp_x10)
 	cam.cfg.comp_x10 = comp_x10;               /* SoC side only */
 }
 
+/* M7: settings changed while the start-up script was running reach the module when it ends */
+static void cam_resync(void)
+{
+	if (cam.cfg.palette != script_cfg.palette)
+		enqueue_user(0x78, 0x20, 1, cam.cfg.palette, 0, 0);
+	if (cam.cfg.range != script_cfg.range)
+		enqueue_user(0x7D, 0x05, 1, range_code[cam.cfg.range < 3u ? cam.cfg.range : 0u], 0, 0);
+	if (cam.cfg.emissivity != script_cfg.emissivity)
+		enqueue_user(0x7D, 0x08, 1, cam.cfg.emissivity, 0, 0);
+	if (cam.cfg.distance_cm != script_cfg.distance_cm)
+		enqueue_user(0x7D, 0x09, 3, 0x02, (uint8_t)(cam.cfg.distance_cm >> 8), (uint8_t)cam.cfg.distance_cm);
+	script_cfg = cam.cfg;
+}
+
 /* start the command at the head of the queue (module answered or not); returns when one step is done */
 static void x_start(void)
 {
@@ -706,6 +735,8 @@ static void x_step(void)
 			if (!cur_valid)
 				return;
 		}
+		if (cap_state && (now - x_t0_ms) < 100u)           /* M6: no I2C while a frame is being clocked out (cur_valid already blocks new captures) */
+			return;
 		if (cmd_send(&cur) < 0) {                      /* module not answering (yet) or bus trouble */
 			x_note_stretch();
 			i2cbb_recover();
@@ -833,6 +864,8 @@ static void cam_bringup(uint32_t now)
 				break;
 			}
 			cam.boot_state = CB_DONE;
+			cam_resync();
+			i2cbb_set_stretch(150u);                      /* M8: the start-up script needs the 1 s tolerance, runtime commands do not (a stuck bus costs 3 x 150 ms, not 3 s) */
 			cam.script_done = 1u;
 			cam_mark(MK_SCRIPT_DONE);
 			cap_hold = 0u;                              /* now the frames may flow (stock order: init first, stream second) */
@@ -850,7 +883,7 @@ static void cam_bringup(uint32_t now)
  * dropped if two more captures finished meanwhile. Once per palette; the result is cached on the card by the application. */
 static void learn_service(uint32_t now)
 {
-	uint32_t p = applied_pal, i, y, x, c0, lo = 0xFFFFu, hi = 0u, span, filled = 0u;
+	uint32_t p = applied_pal, i, y, x, pidx0, lo = 0xFFFFu, hi = 0u, span, filled = 0u;
 	static uint32_t sr[64], sg[64], sb[64], sn[64];
 	const volatile uint8_t *f;
 	const volatile uint16_t *plane;
@@ -859,8 +892,10 @@ static void learn_service(uint32_t now)
 		return;
 	if (cam.captured < learn_ready_cap || (int32_t)(now - learn_next_ms) < 0)
 		return;
-	c0 = cam.captured;
-	f = (const volatile uint8_t *)(uintptr_t)raw_addr(cap_idx);
+	if (pub_idx > 2u)
+		return;
+	pidx0 = pub_idx;
+	f = (const volatile uint8_t *)(uintptr_t)raw_addr(pidx0);       /* the published frame: stays intact while it is published (M5) */
 	plane = (const volatile uint16_t *)(f + 0x1600u);
 	for (i = 0u; i < 192u * 256u; i++) {
 		uint32_t v = plane[i];
@@ -883,7 +918,8 @@ static void learn_service(uint32_t now)
 		const volatile uint8_t *row = f + 0x19600u + y * 384u;
 
 		for (x = 0u; x < 192u; x += 2u) {
-			int32_t yy0 = row[x * 2u], u = (int32_t)row[x * 2u + 1u] - 128, yy1 = row[x * 2u + 2u], v = (int32_t)row[x * 2u + 3u] - 128;
+			/* byte order Y V Y U (the DEFE's input format 0x112 shows correct colours with it; YUYV gave magenta<->green) */
+			int32_t yy0 = row[x * 2u], v = (int32_t)row[x * 2u + 1u] - 128, yy1 = row[x * 2u + 2u], u = (int32_t)row[x * 2u + 3u] - 128;
 			uint32_t k;
 
 			for (k = 0u; k < 2u; k++) {
@@ -898,7 +934,11 @@ static void learn_service(uint32_t now)
 				r = r < 0 ? 0 : r > 255 ? 255 : r;
 				g = g < 0 ? 0 : g > 255 ? 255 : g;
 				b = b < 0 ? 0 : b > 255 ? 255 : b;
+				if (t < lo || t > hi)
+					continue;
 				i = ((t - lo) * 63u) / span;
+				if (i > 63u)
+					i = 63u;
 				sr[i] += (uint32_t)r;
 				sg[i] += (uint32_t)g;
 				sb[i] += (uint32_t)b;
@@ -906,7 +946,7 @@ static void learn_service(uint32_t now)
 			}
 		}
 	}
-	if (cam.captured - c0 >= 2u) {                         /* the buffer was overwritten meanwhile: try again */
+	if (pub_idx != pidx0) {                                /* a newer frame was published meanwhile (the old buffer may be reused): try again */
 		learn_next_ms = now + 100u;
 		return;
 	}

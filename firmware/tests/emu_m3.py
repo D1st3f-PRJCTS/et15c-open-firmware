@@ -392,6 +392,9 @@ UI_ACCENT = 0xFFFFB224
 class Run:
     def __init__(self, name, spl=True, **kw):
         self.name = name
+        ocr = kw.pop("ocr", 0xC0FF8000)                       # OCR the SPL left (bit 30 = block addressing; 0x80FF8000 = SDSC byte addressing)
+        reason = kw.pop("reason", 0x1998)                   # AT32 boot reason handed over by the SPL (0x1998 = button, 0x0108 = charger / USB, 0 = none)
+        self.bmp = kw.pop("bmp", False)                     # photo format BMP (the default is the radiometric JPEG)
         self.soc = M3Soc(**kw)
         self.mu = M.new_arm926_uc()
         self.soc.mu = self.mu
@@ -405,12 +408,13 @@ class Run:
         if spl:
             # what fw/spl/spl.c leaves at SRAM 0xAC00 after handshake + launch + app load
             blk = bytearray(0x880)
-            for off, val in ((0x00, 0x31424453), (0x0C, (1 << 9) | (1 << 15)), (0xB4, 0x1998), (0xD4, self.soc.status),
-                             (0xD8, 0xC8), (0x120, 0x314C5053), (0x124, 11), (0x128, 0), (0x148, 0xC0FF8000), (0x14C, 0x1234), (0x158, 106000),
+            for off, val in ((0x00, 0x31424453), (0x0C, (1 << 9) | (1 << 15)), (0xB4, reason), (0xD4, self.soc.status),
+                             (0xD8, 0xC8), (0x120, 0x314C5053), (0x124, 11), (0x128, 0), (0x148, ocr), (0x14C, 0x1234), (0x158, 106000),
                              (0x15C, 472000)):
                 struct.pack_into("<I", blk, off, val)
             self.mu.mem_write(0xAC00, bytes(blk))
             self.soc.launch_t = -int(0.5 * HZ)               # the module was started by the SPL's launch
+        self.gsa = sym(self.elf, "g_set") + 34 if self.bmp else 0       # settings.photo_fmt: 1 = BMP
         self.cam_addr = sym(self.elf, "cam")
         lay = struct.unpack("<4I", bytes(self.mu.mem_read(sym(self.elf, "cam_layout"), 16)))
         CAM_OFF.update(dict(zip(("calib_stall_last_ms", "calib_interval_last_ms", "calib_avg10_ms", "marks"), lay)))
@@ -468,6 +472,8 @@ class Run:
     def run(self, until, cap_s=30, chunk=60_000):
         n = 0
         while self.soc.t < cap_s * HZ:
+            if self.gsa:
+                self.mu.mem_write(self.gsa, b"\x01")
             try:
                 self.mu.emu_start(self.pc, 0, count=chunk)
             except Exception as e:                              # noqa: BLE001

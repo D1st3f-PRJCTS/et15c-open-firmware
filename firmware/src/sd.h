@@ -8,7 +8,8 @@
  * (cam_video_pause) around transfers. */
 int sd_attach(void);                                  /* 0 ok: reuse the SPL's card state or initialise from CMD0 */
 int sd_ready(void);
-uint32_t sd_blocks(void);                             /* capacity in 512-byte blocks */
+uint32_t sd_blocks(void);                             /* capacity if already known (0 after the SPL hand-over) */
+uint32_t sd_capacity(void);                           /* capacity, reads the CSD when needed (CMD7/9/7); 0 = unknown */                             /* capacity in 512-byte blocks */
 int sd_read(uint32_t lba, uint32_t n, void *buf);     /* buf 4-byte aligned; 0 ok */
 int sd_write(uint32_t lba, uint32_t n, const void *buf);
 uint32_t sd_last_error(void);

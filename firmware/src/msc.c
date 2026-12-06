@@ -135,6 +135,8 @@ void msc_set_online(int on)
 {
 	if (on && !online)
 		ua_pending = 1;
+	if (on)
+		ejected_flag = 0;
 	online = on != 0;
 }
 
@@ -457,6 +459,23 @@ static void finish_data(uint32_t status)
 	st_state = ST_CSW;
 }
 
+/* M3: the session ends while a data phase is running (user exit with the cable plugged): no further byte may reach the disk. The data
+ * phase is cut, the pending sector buffer dropped, the endpoint stalled and the command fails (NOT READY, medium not present). Afterwards
+ * the application may mount the card again. */
+void msc_abort_data(void)
+{
+	if (st_state != ST_DIN && st_state != ST_DOUT)
+		return;
+	stats.errors++;
+	sense(2, 0x3A, 0);
+	io_have = io_off = 0u;
+	if (st_state == ST_DOUT)
+		pending_stall_out = 1u;
+	else
+		pending_stall_in = 1u;
+	finish_data(1u);
+}
+
 static void cbw_received(const uint8_t *b, int n)
 {
 	uint32_t sig = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
@@ -597,22 +616,27 @@ void msc_poll(void)
 	}
 	case ST_DOUT: {
 		int n = hw->out_avail();
-		uint32_t left;
+		uint32_t left, got, room, short_pkt;
 
 		if (n < 0)
 			return;
 		if ((uint32_t)n > sizeof(pkt))
 			n = (int)sizeof(pkt);
 		hw->out_read(pkt, (uint32_t)n);
+		got = (uint32_t)n;
+		short_pkt = got < cur_maxp;                                       /* a short packet ends the host's data phase */
 		left = d_total - d_done;
-		if ((uint32_t)n > left)
-			n = (int)left;
-		for (i = 0u; i < (uint32_t)n; i++)
+		if (got > left)
+			got = left;
+		room = IOBUF_BLOCKS * MSC_BLOCK - io_have;                        /* M4: never past the buffer, whatever the host sends */
+		if (got > room)
+			got = room;
+		for (i = 0u; i < got; i++)
 			iobuf[io_have + i] = pkt[i];
-		io_have += (uint32_t)n;
-		d_done += (uint32_t)n;
-		if (io_have == IOBUF_BLOCKS * MSC_BLOCK || d_done >= d_total) {
-			uint32_t nb = io_have / MSC_BLOCK;
+		io_have += got;
+		d_done += got;
+		if (io_have >= IOBUF_BLOCKS * MSC_BLOCK || d_done >= d_total || short_pkt) {
+			uint32_t nb = io_have / MSC_BLOCK;                            /* only whole blocks reach the disk */
 
 			if (nb && dk->write(c_lba, nb, iobuf)) {
 				stats.errors++;
@@ -628,6 +652,10 @@ void msc_poll(void)
 		}
 		if (d_done >= d_total) {
 			finish_data(pending_status);
+		} else if (short_pkt) {                                           /* host stopped early (case 13): phase error, stall bulk OUT */
+			stats.errors++;
+			pending_stall_out = 1u;
+			finish_data(2u);
 		}
 		break;
 	}

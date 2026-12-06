@@ -49,6 +49,8 @@ class SplSoc(SD.Smhc):
         self.nframes = 0
         self.key_next = 0 if key_from is not None else None
         self.uart_dll = None
+        self.off_frames = 0                                  # AT32 0x21 00 frames the SPL sent (R2: power off instead of FEL)
+        self.mu = None
         self.on_uart0_tx_frame = self._on_tx
 
     def _on_tx(self, s):
@@ -57,6 +59,10 @@ class SplSoc(SD.Smhc):
             cmd, data = fr[self.nframes]
             self.nframes += 1
             self.tx_log.append((cmd, data))
+            if cmd == 0x21 and data == b"\x00":
+                self.off_frames += 1
+                if self.off_frames >= 3 and self.mu:
+                    self.mu.emu_stop()
             if cmd == 0x16:
                 self.uart0_rx.extend(M.make_frame(0x06, b"\x00\xC8"))
             elif cmd == 0x12:
@@ -92,6 +98,7 @@ def make_app(n=34816, seed=1):
 
 def run_spl(soc, until_entry=True):
     mu = M.new_arm926_uc()
+    soc.mu = mu
     mu.mem_map(0x00000000, 0x10000)
     mu.mem_map(0x80000000, 0x02000000)                    # replaced by the DRAM model below
     mu.mem_unmap(0x80000000, 0x02000000)
@@ -202,14 +209,17 @@ def t_fail(name, mutate, code, stage, card=True, key=False, sd_cmds_expected=Tru
     soc.disk[64 * 512:64 * 512 + len(app)] = app
     mutate(soc)
     mu, pc, res, sram, sp = run_spl(soc)
-    assert pc == FEL_HIGH, "%s: stopped at %#x (error %d)" % (name, pc, fld(res, 0x128))
+    if key:                                                   # the FEL key (OK held): the BROM FEL routine
+        assert pc == FEL_HIGH, "%s: stopped at %#x (error %d)" % (name, pc, fld(res, 0x128))
+    else:                                                     # R2: everything else: the camera switches off (0x21 00 x3), never FEL with the power latched
+        assert pc != FEL_HIGH and soc.off_frames == 3, "%s: stopped at %#x, %d power-off frames" % (name, pc, soc.off_frames)
     assert fld(res, 0x128) == code and fld(res, 0x124) == stage, \
         "%s: error %d stage %d, expected %d / %d" % (name, fld(res, 0x128), fld(res, 0x124), code, stage)
     assert fld(res, 0x120) == 0x314C5053 and fld(res, 0x08) == 2
     common(soc, sram, sp)
     if not sd_cmds_expected:
         assert not soc.cmds, "%s: SD touched" % name
-    print("  %-22s -> BROM FEL (0xFFFF0020), error %d at stage %d" % (name, code, stage))
+    print("  %-22s -> %s, error %d at stage %d" % (name, "BROM FEL (0xFFFF0020)" if key else "camera switched off (0x21 00 x3)", code, stage))
 
 
 def t_tools():

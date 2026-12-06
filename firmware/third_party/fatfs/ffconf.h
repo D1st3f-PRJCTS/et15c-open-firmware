@@ -8,14 +8,22 @@
 / Function Configurations
 /---------------------------------------------------------------------------*/
 
+#ifdef ET15C_LOADER
+#define FF_FS_READONLY	1
+#else
 #define FF_FS_READONLY	0
+#endif
 /* This option switches read-only configuration. (0:Read/Write or 1:Read-only)
 /  Read-only configuration removes writing API functions, f_write(), f_sync(),
 /  f_unlink(), f_mkdir(), f_chmod(), f_rename(), f_truncate(), f_getfree()
 /  and optional writing functions as well. */
 
 
+#ifdef ET15C_LOADER
+#define FF_FS_MINIMIZE	3
+#else
 #define FF_FS_MINIMIZE	0
+#endif
 /* This option defines minimization level to remove some basic API functions.
 /
 /   0: Basic functions are fully enabled.
@@ -25,12 +33,20 @@
 /   3: f_lseek() function is removed in addition to 2. */
 
 
+#ifdef ET15C_LOADER
+#define FF_USE_FIND		0
+#else
 #define FF_USE_FIND		1
+#endif
 /* This option switches filtered directory read functions, f_findfirst() and
 /  f_findnext(). (0:Disable, 1:Enable 2:Enable with matching altname[] too) */
 
 
+#ifdef ET15C_LOADER
 #define FF_USE_MKFS		0
+#else
+#define FF_USE_MKFS		1     /* first-boot expand of the install image (store.c) */
+#endif
 /* This option switches f_mkfs() function. (0:Disable or 1:Enable) */
 
 
@@ -47,7 +63,11 @@
 /  (0:Disable or 1:Enable) Also FF_FS_READONLY needs to be 0 to enable this option. */
 
 
+#ifdef ET15C_LOADER
 #define FF_USE_LABEL	0
+#else
+#define FF_USE_LABEL	1
+#endif
 /* This option switches volume label functions, f_getlabel() and f_setlabel().
 /  (0:Disable or 1:Enable) */
 
@@ -113,7 +133,11 @@
 */
 
 
+#ifdef ET15C_LOADER
+#define FF_USE_LFN		0
+#else
 #define FF_USE_LFN		1
+#endif
 #define FF_MAX_LFN		64
 /* The FF_USE_LFN switches the support for LFN (long file name).
 /
@@ -184,7 +208,11 @@
 */
 
 
+#ifdef ET15C_LOADER
 #define FF_MULTI_PARTITION	0
+#else
+#define FF_MULTI_PARTITION	1     /* volume 0 = partition 1 of the card (VolToPart in store.c): f_mkfs formats that partition only */
+#endif
 /* This option switches support for multiple volumes on the physical drive.
 /  By default (0), each logical drive number is bound to the same physical drive
 /  number and only an FAT volume found on the physical drive will be mounted.

@@ -224,9 +224,12 @@ static void begin(uint32_t id)
 void snd_set_enabled(int on)
 {
 	S.enabled = (uint32_t)on;
-	if (!on && S.cur) {
-		dma_stop();
+	if (!on) {                                           /* M10: also the amplifier goes off (a click from the same press may be playing) */
+		if (S.cur)
+			dma_stop();
 		S.cur = 0u;
+		S.pending = 0u;
+		S.amp_off_ms = timer_ms() + 100u;
 	}
 }
 
@@ -274,13 +277,15 @@ void snd_service(void)
 
 	if (S.hw == 1u && (int32_t)(t - S.ready_ms) >= 0) {
 		S.hw = 2u;
-		if (S.pending) {
+		if (S.pending && S.enabled) {
 			uint32_t p = S.pending;
 
 			S.pending = 0u;
 			begin(p);
 		}
 	}
+	if (S.cur && (rd(NDMA_CFG(NDMA_CH)) & 0x80000000u) && (int32_t)(t - S.cur_end_ms) >= 200)   /* M11: the codec never took the data: cut it */
+		dma_stop();
 	if (S.cur && !(rd(NDMA_CFG(NDMA_CH)) & 0x80000000u)) {
 		uint32_t was = S.cur;
 

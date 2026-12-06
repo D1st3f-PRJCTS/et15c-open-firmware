@@ -166,11 +166,13 @@
 #define FB_THERM1_ADDR  0x80390000u  /* 320*427*4 = 0x85700 B */
 #define UI_SCRATCH_ADDR 0x80600000u  /* 320*480*4 compositor scratch (CPU only) */
 #define GAL_THUMB_ADDR  0x80700000u  /* gallery thumbnail cache (200 x 94x125 index images) */
+#define RJ_WORK_ADDR    0x80B00000u  /* radiometric JPEG: FFF block build / read buffer (160 KiB, CPU only) */
 #define GAL_NORM_ADDR   0x80A00000u  /* viewer: normalised 192x256 index image */
 #define FB_UI0_ADDR     0x80420000u  /* 320*480*4 = 0x96000 B */
 #define FB_UI1_ADDR     0x804C0000u  /* 320*480*4 = 0x96000 B */
 #define RAW_FRAME0_ADDR 0x80560000u  /* 0x31600 B */
 #define RAW_FRAME1_ADDR 0x805A0000u  /* 0x31600 B */
+#define RAW_FRAME2_ADDR 0x80E00000u  /* third raw buffer (OS): the published frame is never captured over while a photo is saved */
 
 #define LCD_W           320u
 #define LCD_H           480u

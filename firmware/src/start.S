@@ -71,17 +71,48 @@ vec_table:
 	ldr	pc, [pc, #0x18]	@ IRQ
 	ldr	pc, [pc, #0x18]	@ FIQ
 
-	.word	reset_entry
-	.word	exc_hang
-	.word	exc_hang
-	.word	exc_hang
-	.word	exc_hang
-	.word	exc_hang
+	.word	exc_v0
+	.word	exc_undef
+	.word	exc_swi
+	.word	exc_pabt
+	.word	exc_dabt
+	.word	exc_v5
 	.word	irq_vec_stub
-	.word	exc_hang
+	.word	exc_fiq
 
-exc_hang:
-	b	exc_hang
+/* every exception: record, show a code, let the watchdog reset the system (src/fault.c); the exception-mode stack is not set up, so
+ * select a private one before calling C. r0 = type, r1 = faulting address */
+exc_v0:
+	mov	r0, #0			@ a NULL call: vector 0 does not restart the OS in place any more
+	mov	r1, lr
+	b	exc_common
+exc_undef:
+	mov	r0, #1
+	sub	r1, lr, #4
+	b	exc_common
+exc_swi:
+	mov	r0, #2
+	sub	r1, lr, #4
+	b	exc_common
+exc_pabt:
+	mov	r0, #3
+	sub	r1, lr, #4
+	b	exc_common
+exc_dabt:
+	mov	r0, #4
+	sub	r1, lr, #8
+	b	exc_common
+exc_v5:
+	mov	r0, #6
+	mov	r1, lr
+	b	exc_common
+exc_fiq:
+	mov	r0, #5
+	sub	r1, lr, #4
+exc_common:
+	ldr	sp, =0x81EF0000
+	bl	fault_handler
+	b	.
 
 irq_vec_stub:
 	sub	lr, lr, #4

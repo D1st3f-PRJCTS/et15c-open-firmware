@@ -40,6 +40,7 @@ void msc_set_maxp(uint32_t maxp);                             /* speed changed (
  * 0 = no data (status only), -1 = STALL. *addr = new device address to apply after the status stage (else unchanged -1). */
 int msc_setup(const uint8_t s[8], const uint8_t **data, uint32_t *len, int *addr);
 void msc_poll(void);                                          /* advance the bulk-only engine; never blocks except the disk calls */
+void msc_abort_data(void);                    /* cut a running data phase (no more disk access); CSW fails after the stall is cleared */
 int msc_configured(void);
 void msc_set_online(int on);                                  /* offline: the host sees an empty reader (NOT READY / MEDIUM NOT PRESENT); going online raises a unit attention */
 int msc_ejected(void);                                        /* the host sent START STOP UNIT with eject */

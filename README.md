@@ -53,7 +53,11 @@ Full notes with stock-firmware addresses: [docs/research](docs/research).
 
 ## Snapshots
 
-Stock-compatible radiometric BMP (`ir<N>.bmp`: 320×480 image + 60 B `FR03E` metadata + 256×192 temperature plane), readable by the stock IR-DMM tool. FLIR-style radiometric JPEG (for [Blackbody](https://flathub.org/apps/eu.nimmerfort.blackbody), [ThPP](https://github.com/rodan/thpp), exiftool) is in progress.
+Default: FLIR-style radiometric JPEG, `DCIM/ET15C/IR_NNNN.jpg` — a clean 320×427 image (no UI) plus a FLIR FFF block with the raw 256×192 data and Planck constants. Read with exiftool, flirimageextractor, [Blackbody](https://flathub.org/apps/eu.nimmerfort.blackbody) and other FLIR-compatible tools; the FLIR formula reproduces the camera's temperatures within 0.03 °C. Emissivity/distance are already applied by the module, so the FLIR fields say 1.0 / 0 to avoid a second correction; the real values are in the JPEG comment.
+
+Optional (Settings → snapshot format): stock-compatible BMP `PicS61234/ir<N>.bmp` for the stock IR-DMM tool.
+
+Set the date once (Settings → Device → Date and time); the clock lives in the AT32.
 
 ## Repository
 
@@ -73,11 +77,17 @@ Build: `arm-none-eabi-gcc` (13.3 tested), Python 3 (`unicorn` for tests, Pillow 
 
 Not included (copyrighted, and per-unit encrypted). Dump your own read-only: `sunxi-fel spiflash-read 0 0x400000 stock.bin`.
 
+## Safety
+
+- Stock flash is never written. Card out → stock firmware.
+- Watchdog + safe boot: a crashing `OS.BIN` falls back to the raw copy on the card; if that fails too, the camera switches off. Hold **SAVE** at power-on to force the raw copy, **MENU + Power** for FEL.
+- Details: [firmware/INSTALL.md](firmware/INSTALL.md).
+
 ## Known issues
 
-- UI overlay in saved BMPs shows stripes on a PC (fine on the device).
-- USB link drops after leaving USB-disk mode until replugged.
 - ~13 s from power-on to live image (the module needs time after power-up).
+- First-boot card expansion is tested in an emulator only — keep a copy of your photos.
+- Tested on one unit.
 
 ## License
 

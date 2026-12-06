@@ -32,6 +32,13 @@ void dcache_inv_range(uint32_t addr, uint32_t len)
 {
 	uint32_t end = addr + len;
 	uint32_t line = addr & ~31u;
+
+	/* L7: a partial first / last line may hold dirty data of its neighbours (write-back cache): clean those two lines before they are dropped */
+	if (addr & 31u)
+		__asm__ volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(addr & ~31u) : "memory");
+	if (end & 31u)
+		__asm__ volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(end & ~31u) : "memory");
+	__asm__ volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(0) : "memory");
 	while (line < end) {
 		__asm__ volatile("mcr p15, 0, %0, c7, c6, 1" : : "r"(line) : "memory");
 		line += 32u;

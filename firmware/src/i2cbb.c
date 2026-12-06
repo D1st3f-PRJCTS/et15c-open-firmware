@@ -73,6 +73,11 @@ static int scl_rel(void)
 	return 0;
 }
 
+void i2cbb_set_stretch(uint32_t stretch_ms)
+{
+	stretch_ticks = stretch_ms * 24000u;
+}
+
 void i2cbb_init(uint32_t half, uint32_t stretch_ms)
 {
 	half_us = half ? half : 10u;

@@ -21,6 +21,7 @@ uint32_t ui_lang(void);
 
 /* formatters: write into dst, return the pointer behind the last character (NUL terminated) */
 char *ui_put_s(char *d, const char *s);
+char *ui_put_sn(char *d, uint32_t cap, const char *s);   /* bounded: at most cap-1 bytes (never half a UTF-8 character), always terminated */
 char *ui_put_dec(char *d, uint32_t v);
 char *ui_put_hex(char *d, uint32_t v, uint32_t digits);
 char *ui_put_temp(char *d, int32_t t_x10, int fahrenheit);          /* "-12.3C" / "53.6F" (debug) */

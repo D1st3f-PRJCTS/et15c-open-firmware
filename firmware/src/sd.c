@@ -34,7 +34,7 @@
 #define RI_RESPTMO  (1u << 8)
 #define RI_ERRORS   ((1u << 1) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 15))
 
-static uint32_t ccs, rca, blocks, ready, last_err;
+static uint32_t ccs, rca, blocks, ready, last_err, cap_tried;
 
 static uint32_t tk(void)
 {
@@ -245,6 +245,36 @@ uint32_t sd_blocks(void)
 	return blocks;
 }
 
+/* capacity in blocks; after the SPL hand-over the CSD has not been read: deselect the card, read the CSD (CMD9 needs stand-by),
+ * select it again. 0 = unknown. Only for idle moments (no transfer in flight). */
+uint32_t sd_capacity(void)
+{
+	uint32_t resp[4], b = 0u;
+	int i, sel = -1;
+
+	if (blocks || !ready || cap_tried)                       /* one probe per session (it deselects the card for a moment) */
+		return blocks;
+	cap_tried = 1u;
+	if (cmd(7u, 0u, 0u, 0, 0) == 0 && cmd(9u, rca << 16, R_R2, resp, 0) == 0) {
+		csd_capacity(resp);
+		b = blocks;
+		blocks = 0u;
+	}
+	for (i = 0; i < 3 && sel; i++)                           /* E4: select the card again - three tries */
+		sel = cmd(7u, rca << 16, R_R1, resp, 1) ? -1 : 0;
+	if (sel) {                                               /* still in stand-by: bring it back with a full initialisation (a card must never be lost to a probe) */
+		ready = 0u;
+		if (sd_attach() != 0)
+			return 0u;
+		if (!b)
+			b = blocks;
+	}
+	if (ccs && (b & 1023u))                                  /* a block-addressed card's capacity is a multiple of 1024 blocks: anything else is a bad decode */
+		b = 0u;
+	blocks = b;
+	return blocks;
+}
+
 uint32_t sd_last_error(void)
 {
 	return last_err;
@@ -262,9 +292,29 @@ static int fail_reset(void)
 	return -1;
 }
 
+/* FatFs hands over buffers at any byte offset (after the partial first sector of a write / read): ARM9 word accesses at an
+ * unaligned address rotate (load) or drop the low address bits (store), so those go byte by byte. */
+static uint32_t get_unal(const uint32_t *buf, uint32_t i)
+{
+	const uint8_t *b = (const uint8_t *)buf + i * 4u;
+
+	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static void put_unal(uint32_t *buf, uint32_t i, uint32_t v)
+{
+	uint8_t *b = (uint8_t *)buf + i * 4u;
+
+	b[0] = (uint8_t)v;
+	b[1] = (uint8_t)(v >> 8);
+	b[2] = (uint8_t)(v >> 16);
+	b[3] = (uint8_t)(v >> 24);
+}
+
 static int xfer(int write, uint32_t lba, uint32_t n, uint32_t *buf)
 {
 	uint32_t resp[4], i, t, words = n * 128u, rint;
+	uint32_t unal = (uint32_t)(uintptr_t)buf & 3u;
 
 	if (!ready || n == 0u || n > 2048u)
 		return -1;
@@ -288,7 +338,7 @@ static int xfer(int write, uint32_t lba, uint32_t n, uint32_t *buf)
 					return fail_reset();
 				}
 			}
-			wr(SD_FIFO, buf[i]);
+			wr(SD_FIFO, unal ? get_unal(buf, i) : buf[i]);
 		} else {
 			while (rd(SD_STAR) & 4u) {                    /* FIFO empty */
 				rint = rd(SD_RISR);
@@ -297,7 +347,10 @@ static int xfer(int write, uint32_t lba, uint32_t n, uint32_t *buf)
 					return fail_reset();
 				}
 			}
-			buf[i] = rd(SD_FIFO);
+			if (unal)
+				put_unal(buf, i, rd(SD_FIFO));
+			else
+				buf[i] = rd(SD_FIFO);
 		}
 	}
 	t = tk();

@@ -37,8 +37,32 @@ mkdir -p "$FW_DIR/out"
 cc -std=c99 -Wall -Wextra -Wno-unused-parameter -I"$FW_DIR/src" "$FW_DIR/tests/msc_host_test.c" "$FW_DIR/src/msc.c" -o "$FW_DIR/out/msc_host_test"
 "$FW_DIR/out/msc_host_test"
 
+echo "=== 3b5b. bounded UI text helpers (host, ASan/UBSan) ==="
+cc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -I"$FW_DIR/src" "$FW_DIR/tests/ui_host_test.c" "$FW_DIR/src/ui.c" -o "$FW_DIR/out/ui_host_test"
+"$FW_DIR/out/ui_host_test"
+
+echo "=== 3b5c. radiometric JPEG writer: exiftool -FLIR:all + Planck round trip over -20..550 C (skipped without exiftool) ==="
+$PY "$FW_DIR/tests/rjpg_verify.py"
+
 echo "=== 3b6. USB disk path: firmware + MUSB register model + scripted host ==="
 $PY "$FW_DIR/tests/emu_usb.py"
+
+echo "=== 3b7. permanent loader (OS.BIN from the FAT partition, raw fallback, FEL) + user SD image ==="
+python3 -I "$FW_DIR/tools/mkimage.py"
+$PY "$FW_DIR/tests/emu_loader.py"
+
+echo "=== 3b8. faults + watchdog (undefined instruction, NULL call, main-loop hang) ==="
+$PY "$FW_DIR/tests/emu_fault.py"
+
+echo "=== 3b9. boot reason (charge-only start), low battery, loader safe-boot record cleared by a healthy OS ==="
+$PY "$FW_DIR/tests/emu_boot.py"
+
+echo "=== 3b10. sdw.py install-layout (partition checks, backup, order, verify) + the whole boot chain SPL -> loader -> raw OS on a card with photos ==="
+python3 -I "$FW_DIR/tests/sdw_layout_test.py"
+$PY "$FW_DIR/tests/emu_chain.py"
+
+echo "=== 3b11. first-boot expand: card models, power cuts at every kind of write, failures, user data, SDSC, 64 GiB (several minutes) ==="
+$PY "$FW_DIR/tests/emu_expand.py" large small nomarker userfile hidden part2 junk newer safeboot cuts failure resume sdsc csd r4 r5 big
 
 echo "=== 3c. FEL SD writer (out/sdw.bin): offline SMHC0 + SD card model, host script dry run ==="
 if grep -nE "\b(mcr|mrc)\b.*p15|cp15" "$FW_DIR/out/sdw.lst"; then

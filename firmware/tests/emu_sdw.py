@@ -37,6 +37,55 @@ PARAM, STATUS, BUF_A, BUF_B = 0x80140000, 0x80141000, 0x80200000, 0x80300000
 OK_STAGES = 14                                           # stages up to clk-up
 
 
+class SparseDisk:
+    """a card of `total` bytes whose first bytes come from `base` and whose rest is zero until written (a 64 GiB card without 64 GiB of RAM)"""
+    def __init__(self, total, base=b""):
+        self.total = total
+        self.base = bytearray(base)
+        self.over = {}
+
+    def __len__(self):
+        return self.total
+
+    def _read(self, a, b):
+        out = bytearray(self.base[a:min(b, len(self.base))])
+        pos = max(a, len(self.base))
+        while pos < b:
+            sec = pos // 512
+            chunk = self.over.get(sec, bytes(512))
+            lo = pos - sec * 512
+            take = min(512 - lo, b - pos)
+            out += chunk[lo:lo + take]
+            pos += take
+        return bytes(out)
+
+    def __getitem__(self, k):
+        if isinstance(k, slice):
+            a, b, _ = k.indices(self.total)
+            return self._read(a, b)
+        return self._read(k, k + 1)[0]
+
+    def __setitem__(self, k, v):
+        assert isinstance(k, slice)
+        a, b, _ = k.indices(self.total)
+        v = bytes(v)
+        assert len(v) == b - a
+        nb = len(self.base)
+        if a < nb:
+            n = min(b, nb) - a
+            self.base[a:a + n] = v[:n]
+            a, v = a + n, v[n:]
+        pos = a
+        while pos < b:
+            sec = pos // 512
+            cur = bytearray(self.over.get(sec, bytes(512)))
+            lo = pos - sec * 512
+            take = min(512 - lo, b - pos)
+            cur[lo:lo + take] = v[pos - a:pos - a + take]
+            self.over[sec] = bytes(cur)
+            pos += take
+
+
 class Smhc(M.F1C100sModel):
     def __init__(self, blocks=16384, ccs=1, card=True, corrupt_write=False, stale_timer=0, alias_32m=False,
                  initial_clocks="osc24"):
@@ -63,6 +112,12 @@ class Smhc(M.F1C100sModel):
         self.star_reads = 0
         self.violations = []
         self.csd_c_size = blocks // 1024 - 1
+        self.csd_v1 = False                  # CSD version 1 (SDSC, byte addressing): capacity from csd_blocks
+        self.csd_blocks = 0
+        self.fail_cmd9 = False               # CMD9 gets no answer
+        self.fail_select = 0                 # the next n "select card" CMD7 get no answer
+        self.write_log = []                  # (lba, blocks) of every committed write
+        self.write_hook = None               # hook(lba, data) -> (ok, data', stop): fail / tear a write, or stop the emulation right after it
         self.cid = (0x03534453, 0x4D554C41, 0x00100001, 0x12345678)
 
     def v(self, msg):
@@ -203,17 +258,31 @@ class Smhc(M.F1C100sModel):
         elif idx == 9:
             if arg >> 16 != self.rca or not long:
                 self.v("CMD9 arg/flags")
-            c = self.csd_c_size
-            w = [0x40000000, c >> 16, (c & 0xFFFF) << 16, 0]
+            if self.fail_cmd9:
+                self.rint_set((1 << 1) | (1 << 8))
+                return
+            if self.csd_v1:
+                c = self.csd_blocks // 512 - 1                 # READ_BL_LEN 9, C_SIZE_MULT 7: blocks = (C_SIZE + 1) * 512
+                w = [0, (9 << 16) | (c >> 2), ((c & 3) << 30) | (7 << 15), 0]
+            else:
+                c = self.csd_c_size
+                w = [0x40000000, c >> 16, (c & 0xFFFF) << 16, 0]
             self.resp(w, long=True)
             self.rint_set(done)
             return
         elif idx == 7:
-            if arg >> 16 != self.rca:
-                self.v("CMD7 rca")
-            self.state = "tran"
-            self.busy = 2
-            r = [0x700]
+            if arg >> 16 == 0 and not has:                  # deselect (no response)
+                self.state = "stby"
+            else:
+                if arg >> 16 != self.rca:
+                    self.v("CMD7 rca")
+                if self.fail_select > 0:
+                    self.fail_select -= 1
+                    self.rint_set((1 << 1) | (1 << 8))
+                    return
+                self.state = "tran"
+                self.busy = 2
+                r = [0x700]
         elif idx == 16:
             if arg != 512:
                 self.v("CMD16 arg")
@@ -222,7 +291,7 @@ class Smhc(M.F1C100sModel):
             r = [0x900]
             self.busy = 1
         elif idx == 13:
-            st = 7 if self.prg > 0 else 4
+            st = 7 if self.prg > 0 else (3 if self.state == "stby" else 4)
             if self.prg > 0:
                 self.prg -= 1
             r = [(st << 9) | (0 if st == 7 else (1 << 8))]
@@ -238,6 +307,8 @@ class Smhc(M.F1C100sModel):
 
     def data_cmd(self, idx, arg, val):
         n = self.sd.get(0x14, 0)
+        if self.state not in ("tran", "idle"):
+            self.v("data command while the card is deselected")
         if self.sd.get(0x10, 0) != 512 or n % 512 or n == 0:
             self.v("BKSR/BYCR %d/%d" % (self.sd.get(0x10, 0), n))
         if not (self.sd.get(0, 0) >> 31) & 1:
@@ -270,12 +341,28 @@ class Smhc(M.F1C100sModel):
         data = bytes(self.fifo_out[:self.expect])
         if self.corrupt:
             data = bytes([data[0] ^ 0xFF]) + data[1:]
-        self.disk[self.wr_lba * 512:self.wr_lba * 512 + len(data)] = data
+        stop = False
+        dropped = False
+        if self.write_hook:
+            ok, data, stop = self.write_hook(self.wr_lba, data)
+            if ok is None:                                     # the power is gone: the write is accepted by the host's view but never reaches the card
+                dropped = True
+            elif not ok:                                       # the card refuses this write (data CRC error)
+                self.fifo_out = bytearray()
+                self.expect = 0
+                self.rint_set((1 << 1) | (1 << 9))
+                return
+        if not dropped:
+            self.write_log.append((self.wr_lba, len(data) // 512))
+            self.disk[self.wr_lba * 512:self.wr_lba * 512 + len(data)] = data
+        self._stop_after = stop
         self.fifo_out = bytearray()
         self.expect = 0
         self.rint_set((1 << 3) | self.wr_auto)
         self.busy = 4
         self.prg = 2
+        if stop and getattr(self, "mu", None):
+            self.mu.emu_stop()
 
 
 def run_payload(soc, params, data_a=None, max_instr=60_000_000):
