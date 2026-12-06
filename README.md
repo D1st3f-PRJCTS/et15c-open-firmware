@@ -17,11 +17,10 @@ It boots from the microSD card; the stock firmware in SPI flash is never touched
 
 ## Install
 
-Planned release flow:
-
-1. Flash `et15c-sd.img` to a microSD card once with [balenaEtcher](https://etcher.balena.io/) or Rufus (erases the card). Any card ≥ 64 MB; the photo partition grows to the full card on first boot.
-2. Put the card in (slot is under the battery), power on.
-3. Update later by copying `ET15C/OS.BIN` to the card (USB-disk mode of the camera or a card reader).
+1. Download `et15c-sd.img` from the [latest release](https://github.com/D1st3f-PRJCTS/et15c-open-firmware/releases/latest) *(first release coming soon)*.
+2. Flash it once with [balenaEtcher](https://etcher.balena.io/) or [Rufus](https://rufus.ie/) — this erases the card. Any card ≥ 64 MB; the photo partition grows to the full card on first boot.
+3. Put the card in (slot is under the battery), power on.
+4. Update later: copy `OS.BIN` from a newer release to `ET15C/OS.BIN` on the card (camera's USB-disk mode or a card reader).
 
 Why the one-time image: the SoC boot ROM loads the bootloader from a raw sector at 8 KiB, not from a file.
 
