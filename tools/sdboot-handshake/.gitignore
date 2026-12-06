@@ -1,0 +1,6 @@
+out/*.elf
+out/*.bin
+out/*.lst
+__pycache__/
+*.pyc
+result.bin

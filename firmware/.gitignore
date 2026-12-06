@@ -1,0 +1,9 @@
+out/*.bin
+out/*.elf
+out/*.lst
+out/*.png
+__pycache__/
+*.pyc
+out/dbg_dryrun/
+out/*.txt
+out/msc_host_test
