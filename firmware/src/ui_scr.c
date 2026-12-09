@@ -8,6 +8,8 @@
 #include "at32.h"
 #include "settings.h"
 #include "store.h"
+#include "sd.h"
+#include "rec.h"
 #include "fb.h"
 #include "ui.h"
 #include "gfx.h"
@@ -46,12 +48,14 @@ static struct {
 	uint32_t latch_ms;
 	uint32_t toast_until, toast_kind, toast_title, toast_sub_id;
 	char toast_text[96];                        /* worst case: the longest UTF-8 title (37 B) or "Збережено ir4294967295.bmp" (35 B), bounded copies only */
+	char toast_sub[64];                         /* a "saved" toast with its own second line (videos); empty = the photo text */
 	uint32_t pal_entry;                         /* palette at the time the sheet opened (Back restores it) */
 	int32_t rec[4];
 	uint32_t rec_n;
 	uint32_t confirm;                           /* 0 none, 1 delete this photo, 2 delete all */
 	uint32_t frozen_btn;
 	uint32_t closing;
+	uint32_t rep_lvl;                           /* auto-repeat speed of the step being delivered: 0, 1 (faster), 2 (big steps) */
 } U;
 
 /* ---------------------------------------------------------------- palettes (approximation of the module's 15 LUTs)
@@ -279,6 +283,8 @@ struct live_view {
 	char status_l[40], status_r[40], big[20], cap[64], hot[20], cold[20], smax[16], smin[16], rng[24], eps[16], pct[12];
 	char alarm_l[44];
 	char warm_sub[72];
+	uint8_t rec;                                 /* a screen recording runs: red dot + mm:ss in the status pill */
+	char rec_t[12];
 };
 static struct live_view LV;
 
@@ -344,8 +350,15 @@ static void d_status(const void *arg)
 		gfx_text(FONT_F11S, x + 6, 27, C_COLD, ui_str(S_USB_CHIP));
 		x += w + 8;
 	}
-	if (v->torch)
+	if (v->torch) {
 		gfx_disc(x + 4, 23, 4, C_ACC);
+		x += 14;
+	}
+	if (v->rec) {                                         /* recording: red dot + mm:ss, right of everything else */
+		gfx_rrect(x - 2, 13, 62, 20, 10, 0x59000000u, 0u, 0);
+		gfx_disc(x + 8, 23, 5, 0xFFFF3B30u);
+		gfx_text(FONT_F12S, x + 18, 27, C_TEXT, v->rec_t);
+	}
 	d_battery(302, 23, v, v->pct);
 }
 
@@ -558,6 +571,14 @@ static void live_latch(void)
 	v->warm = cam.state == CAM_WARMUP || (!v->have && !v->nosig && !v->cal);
 	v->frozen = cam.frozen;
 	v->usb = AS.usb_host && !AS.usb_active;
+	{
+		const struct rec_status *rs = rec_status();
+		uint32_t sec = rs->ms / 1000u;
+
+		v->rec = (uint8_t)rs->on;
+		v->rec_t[0] = (char)('0' + (sec / 600u) % 10u); v->rec_t[1] = (char)('0' + (sec / 60u) % 10u); v->rec_t[2] = ':';
+		v->rec_t[3] = (char)('0' + (sec % 60u) / 10u); v->rec_t[4] = (char)('0' + sec % 10u); v->rec_t[5] = '\0';
+	}
 	v->alarm = AS.alarm_on && !AS.alarm_muted;
 	v->torch = (uint8_t)AS.torch;
 	v->pal = g_set.palette < 15u ? g_set.palette : 0u;
@@ -640,7 +661,9 @@ static uint32_t lv_sig_status(const struct live_view *v)
 
 	h = hs(h, v->status_l); h = hs(h, v->rng); h = hs(h, v->eps); h = hs(h, v->pct);
 	h = gfx_h(h, (uint32_t)v->frozen | (uint32_t)v->torch << 1 | (uint32_t)v->charging << 2 | (uint32_t)v->batt_lvl << 3 |
-	             (uint32_t)v->alarm << 8 | (uint32_t)v->batt_valid << 9 | (uint32_t)v->usb << 10);
+	             (uint32_t)v->alarm << 8 | (uint32_t)v->batt_valid << 9 | (uint32_t)v->usb << 10 | (uint32_t)v->rec << 11);
+	if (v->rec)
+		h = hs(h, v->rec_t);
 	if (v->alarm) {
 		h = hs(h, v->alarm_l);
 		h = hs(h, v->status_r);
@@ -659,14 +682,12 @@ static void build_live(void)
 		l2 = ui_str(S_MUTE);
 	else if (AS.usb_host && AS.usb_offer)
 		l2 = ui_str(S_USB_DISK);
-	sk_set_live(l0, ui_str(S_LONG_POINTS), ui_str(S_SNAP), ui_str(S_LONG_CLEAR), l2,
-	            v->alarm ? ui_str(S_SOUND_OFF_SUB) : ui_str(S_LONG_TORCH), ui_str(S_PALETTE), ui_str(S_LONG_RANGE));
-	if (U.now < U.toast_until && U.toast_kind == 1u && !v->cal) {
+	/* UI_KEYS.md: the four front buttons carry a long action here (no auto-repeat), and every one is named in the second line -
+	 * also while calibrating, during an alarm and while the "saved" toast offers the gallery */
+	sk_set_live(l0, U.rec_n < 4u ? ui_str(S_LONG_POINTS) : "", ui_str(S_SNAP), v->rec ? ui_str(S_LONG_STOP) : ui_str(S_LONG_VIDEO), l2,
+	            ui_str(S_LONG_TORCH), ui_str(S_PALETTE), ui_str(S_LONG_RANGE));
+	if (U.now < U.toast_until && U.toast_kind == 1u && !v->cal)
 		SK.l[1] = ui_str(S_GALLERY);
-		SK.s[1] = "2 " "с";
-	}
-	if (v->cal)
-		sk_set_live(l0, "", ui_str(S_SNAP), "", l2, "", ui_str(S_PALETTE), "");
 	if (v->cal)
 		gfx_comp(10, 0, 0, 320, IMG_H + 3, 1u, d_dim, 0);
 	if (v->alarm)
@@ -712,7 +733,8 @@ static void build_live(void)
 		gfx_comp(19, PL.x, PL.y, PL.w, PL.h, hs(hs(gfx_h(11u, kind << 8 | (kind ? 0u : v->spin)), t), s), d_plate, &PL);
 	}
 	if (U.now < U.toast_until) {
-		PT.title = U.toast_text; PT.sub = U.toast_kind == 1u ? ui_str(S_SAVED_SUB) : ui_str(U.toast_sub_id);
+		PT.title = U.toast_text;
+		PT.sub = U.toast_kind == 1u ? (U.toast_sub[0] ? U.toast_sub : ui_str(S_SAVED_SUB)) : ui_str(U.toast_sub_id);
 		PT.kind = U.toast_kind == 1u ? 1u : 2u;
 		plate_layout(&PT, 64);
 		gfx_comp(20, PT.x, PT.y, PT.w, PT.h, hs(hs(13u, PT.title), PT.sub), d_toast, &PT);
@@ -768,7 +790,7 @@ static void build_pal(void)
 
 /* ---------------------------------------------------------------- generic list rows (settings, about) */
 enum { E_EMIS = 1, E_DIST, E_RANGE, E_COMP, E_UNITS, E_LIMIT, E_BRIGHT, E_SLEEP, E_OFF, E_LANG, E_VOLUME, E_FMT,
-       R_ALARM_EN, R_SOUND, R_GALLERY, R_DELALL, R_ABOUT, R_VER, R_BATT, R_CARD, R_DEBUG, R_BTEST, R_TIME, R_USB, R_USBGO };
+       R_ALARM_EN, R_SOUND, R_GALLERY, R_DELALL, R_ABOUT, R_VER, R_BATT, R_CARD, R_DEBUG, R_BTEST, R_TIME, R_USB, R_USBGO, R_CLEARPTS };
 enum { RK_LINK, RK_TOGGLE, RK_INFO };
 struct lrow { uint8_t id, kind; };
 struct lgroup { uint16_t title; uint8_t n; const struct lrow *rows; };
@@ -781,6 +803,7 @@ static const struct lrow g_dev[] = { { E_BRIGHT, RK_LINK }, { E_SLEEP, RK_LINK }
                                      { R_USB, RK_TOGGLE }, { R_TIME, RK_LINK }, { R_ABOUT, RK_LINK } };
 static const struct lrow g_photo[] = { { R_GALLERY, RK_LINK }, { R_DELALL, RK_LINK }, { E_FMT, RK_LINK } };
 static const struct lrow g_usbgo[] = { { R_USBGO, RK_LINK } };
+static const struct lrow g_points[] = { { R_CLEARPTS, RK_LINK } };
 static const struct lgroup set_groups[] = {
 	{ S_G_MEASURE, 5, g_meas }, { S_G_ALARM, 4, g_alarm }, { S_G_DEVICE, 7, g_dev }, { S_G_PHOTOS, 3, g_photo },
 };
@@ -962,6 +985,12 @@ static void row_text(uint32_t id, char *label, char *val)
 	case R_SOUND: (void)ui_put_s(label, ui_str(S_SOUND)); break;
 	case R_USB: (void)ui_put_s(label, ui_str(S_USB_DISK)); break;
 	case R_USBGO: (void)ui_put_s(label, ui_str(S_USB_GO)); break;
+	case R_CLEARPTS:
+		q = ui_put_s(label, ui_str(S_CLEAR_POINTS));
+		q = ui_put_s(q, " (");
+		q = ui_put_dec(q, U.rec_n);
+		(void)ui_put_s(q, ")");
+		break;
 	case R_GALLERY: (void)ui_put_s(label, ui_str(S_GALLERY)); break;
 	case R_DELALL: (void)ui_put_s(label, ui_str(S_DELETE_ALL)); break;
 	case R_ABOUT: (void)ui_put_s(label, ui_str(S_ABOUT)); break;
@@ -1194,14 +1223,20 @@ static uint32_t list_row_id(const struct lgroup *gr, uint32_t ng, int32_t sel, u
 /* the Photos group shows the USB-disk entry only while a host is on the bus */
 static const struct lgroup *sgroups(uint32_t *n)
 {
-	static struct lgroup g[5];
+	static struct lgroup g[6];
 	uint32_t i, o = 0u;
 
+	if (U.rec_n) {                                           /* recorded points: "clear points" on top while there are any */
+		g[o].title = S_G_POINTS;
+		g[o].n = 1u;
+		g[o].rows = g_points;
+		o++;
+	}
 	if (AS.usb_host && !AS.usb_active) {
-		g[0].title = S_G_PC;
-		g[0].n = 1u;
-		g[0].rows = g_usbgo;
-		o = 1u;
+		g[o].title = S_G_PC;
+		g[o].n = 1u;
+		g[o].rows = g_usbgo;
+		o++;
 	}
 	for (i = 0u; i < 4u; i++)
 		g[o + i] = set_groups[i];
@@ -1233,8 +1268,10 @@ static void build_about(void)
 /* ---------------------------------------------------------------- value editors */
 static struct {
 	uint32_t id;
-	int32_t psel;                               /* focused preset / choice row */
+	int32_t psel;                               /* focused preset row (zone 1) */
 	uint32_t from;                              /* screen to return to */
+	uint32_t zone;                              /* 0: the value (MARK / HOLD = - / +), 1: the preset list (MARK / HOLD = up / down) */
+	int32_t entry;                              /* the value when the editor opened: Back restores it */
 } E;
 
 struct preset { const char *label; int32_t v; char buf[12]; };
@@ -1381,8 +1418,8 @@ static void build_edit(void)
 				r->y = y + (int)i * 40;
 				r->first = (uint8_t)(i == 0u);
 				r->last = (uint8_t)(i + 1u == PSn);
-				r->focus = (uint8_t)(PS[i].v == v);
-				r->check = 0u;
+				r->focus = (uint8_t)(E.zone == 1u && (int32_t)i == E.psel);
+				r->check = (uint8_t)(E.zone == 0u && PS[i].v == v);
 				(void)ui_put_s(r->label, PS[i].label);
 				if (E.id == E_DIST) {
 					char *e = r->label;
@@ -1395,7 +1432,7 @@ static void build_edit(void)
 					(void)ui_put_s(r->val, PS[i].buf);
 				}
 				h = hs(hs(gfx_h(8u, (uint32_t)r->y), r->label), r->val);
-				h = gfx_h(h, (uint32_t)r->focus | (uint32_t)r->first << 1 | (uint32_t)r->last << 2);
+				h = gfx_h(h, (uint32_t)r->focus | (uint32_t)r->first << 1 | (uint32_t)r->last << 2 | (uint32_t)r->check << 3);
 				gfx_comp((uint16_t)(100 + i), 12, r->y, 296, 40, h, d_erow, r);
 			}
 		}
@@ -1410,7 +1447,10 @@ static void build_edit(void)
 				(void)ui_put_s(st, "0.1");
 			else
 				(void)ui_put_dec(st, (uint32_t)nr.step);
-			sk_set(ui_str(S_BACK), "", "−", PSn ? ui_str(S_LONG_PRESET) : st, "+", PSn ? ui_str(S_LONG_PRESET) : st, ui_str(S_DONE), "");
+			if (PSn && E.zone)                              /* the preset list has the focus: up / down, MENU chooses it */
+				sk_set(ui_str(S_BACK), "", GI_UP, ui_str(S_UP), GI_DOWN, ui_str(S_DOWN), ui_str(S_SELECT), ui_str(S_LONG_VALUE));
+			else
+				sk_set(ui_str(S_BACK), "", "−", st, "+", st, ui_str(S_DONE), PSn ? ui_str(S_LONG_PRESETS) : "");
 			(void)s2;
 		}
 		comp_softkeys();
@@ -1521,7 +1561,7 @@ static void time_key(uint32_t cell, uint32_t kind)
 		}
 		return;
 	}
-	if ((cell != 1u && cell != 2u) || kind == UK_LONG)
+	if ((cell != 1u && cell != 2u) || (kind != UK_SHORT && kind != UK_REPEAT))
 		return;
 	lo = idx == 0u ? 20 : (idx == 1u || idx == 2u) ? 1 : 0;
 	hi = idx == 0u ? 99 : idx == 1u ? 12 : idx == 2u ? (int32_t)te_dim(TE.v[0], TE.v[1]) : idx == 3u ? 23 : 59;
@@ -1535,53 +1575,97 @@ static void time_key(uint32_t cell, uint32_t kind)
 		TE.v[2] = (uint8_t)te_dim(TE.v[0], TE.v[1]);
 }
 
+static int edit_presets(void)
+{
+	if (is_choice(E.id))
+		return 0;
+	presets_build();
+	return PSn != 0u;
+}
+
 static void edit_open(uint32_t id, uint32_t from)
 {
 	E.id = id;
 	E.from = from;
 	E.psel = 0;
+	E.zone = 0u;
+	E.entry = is_choice(id) ? (int32_t)choice_get(id) : num_get(id);
 	U.scr = SC_EDIT;
 	gfx_invalidate();
 }
 
+/* value editors (UI_KEYS.md): SAVE = back = cancel (the value of the entry comes back), MENU = done (keep) - or, in the preset list,
+ * choose the focused preset (and done); MENU long switches between the value and the preset list; MARK / HOLD (and the side
+ * buttons) = - / + with accelerating auto-repeat, or up / down in the preset list; never a long press on MARK / HOLD */
 static void edit_key(uint32_t cell, uint32_t kind)
 {
-	if (cell == 0u || (cell == 3u && kind == UK_SHORT)) {
+	int psets = edit_presets();
+
+	if (cell == 0u) {
+		if (kind != UK_SHORT)
+			return;
+		if (is_choice(E.id)) {
+			if ((int32_t)choice_get(E.id) != E.entry)
+				choice_set(E.id, (uint32_t)E.entry);
+		} else if (num_get(E.id) != E.entry) {
+			num_set(E.id, E.entry);
+		}
 		U.scr = E.from;
 		gfx_invalidate();
 		return;
 	}
+	if (cell == 3u) {
+		if (kind == UK_LONG && psets) {
+			int32_t v = num_get(E.id);
+			uint32_t i;
+
+			E.zone = !E.zone;
+			if (E.zone) {
+				int32_t best = 0x7FFFFFFF;
+
+				E.psel = 0;
+				for (i = 0u; i < PSn; i++) {                 /* start at the preset nearest to the value */
+					int32_t d = PS[i].v > v ? PS[i].v - v : v - PS[i].v;
+
+					if (d < best) {
+						best = d;
+						E.psel = (int32_t)i;
+					}
+				}
+			}
+			return;
+		}
+		if (kind != UK_SHORT)
+			return;
+		if (psets && E.zone)
+			num_set(E.id, PS[E.psel].v);
+		U.scr = E.from;
+		gfx_invalidate();
+		return;
+	}
+	if ((cell != 1u && cell != 2u) || (kind != UK_SHORT && kind != UK_REPEAT))
+		return;
 	if (is_choice(E.id)) {
 		uint32_t n = choice_n(E.id), cur = choice_get(E.id);
 
-		if (kind == UK_LONG)
-			return;
 		if (cell == 1u)
 			choice_set(E.id, cur ? cur - 1u : n - 1u);
-		else if (cell == 2u)
+		else
 			choice_set(E.id, cur + 1u < n ? cur + 1u : 0u);
 		return;
 	}
-	if (cell == 1u || cell == 2u) {
+	if (psets && E.zone) {
+		if (cell == 1u && E.psel > 0)
+			E.psel--;
+		else if (cell == 2u && E.psel + 1 < (int32_t)PSn)
+			E.psel++;
+		return;
+	}
+	{
 		struct nrange nr = num_range(E.id);
 		int32_t v = num_get(E.id), dir = cell == 2u ? 1 : -1;
 
-		if (kind == UK_LONG && PSn) {                       /* jump to the previous / next preset */
-			int32_t best = v;
-			uint32_t i;
-
-			for (i = 0u; i < PSn; i++) {
-				if (dir > 0 && PS[i].v > v && (best == v || PS[i].v < best))
-					best = PS[i].v;
-				if (dir < 0 && PS[i].v < v && (best == v || PS[i].v > best))
-					best = PS[i].v;
-			}
-			num_set(E.id, best);
-			return;
-		}
-		if (kind == UK_LONG)
-			return;
-		v += dir * (kind == UK_REPEAT ? nr.fast : nr.step);
+		v += dir * (kind == UK_REPEAT && U.rep_lvl >= 2u ? nr.fast : nr.step);
 		if (v < nr.min)
 			v = nr.min;
 		if (v > nr.max)
@@ -1601,12 +1685,14 @@ static struct {
 	uint32_t nums[GAL_MAX];                     /* ascending file numbers; display order is newest first */
 	uint8_t tstate[GAL_MAX];                    /* 0 not loaded, 1 ready, 2 unreadable */
 	uint8_t tpal[GAL_MAX];
-	int32_t tmax[GAL_MAX];
+	uint8_t video[GAL_MAX];                     /* the entry (display order) is a screen recording VID_<NNNN>.avi */
+	int32_t tmax[GAL_MAX];                      /* photos: max temperature; videos: duration in ms */
 } G;
 
 static struct shot SH;                          /* the photo being processed / viewed */
 static uint8_t *const NORM = (uint8_t *)(uintptr_t)GAL_NORM_ADDR;       /* 192x256 index image of SH */
-static struct { int32_t ctr, mx, mn; int16_t mxx, mxy, mnx, mny; uint32_t pal, num, ok; } VW;
+static struct { int32_t ctr, mx, mn; int16_t mxx, mxy, mnx, mny; uint32_t pal, num, ok, video, vms, vframes; } VW;
+static uint16_t *const VPREV = (uint16_t *)(uintptr_t)GAL_VPREV_ADDR;     /* the viewed video's first frame */
 
 static uint32_t gal_num(uint32_t disp)
 {
@@ -1616,6 +1702,33 @@ static uint32_t gal_num(uint32_t disp)
 static uint8_t *thumb_px(uint32_t slot)
 {
 	return (uint8_t *)(uintptr_t)(GAL_THUMB_ADDR + slot * TH_BYTES);
+}
+
+static uint16_t *vthumb_px(uint32_t slot)
+{
+	return (uint16_t *)(uintptr_t)(GAL_VTHUMB_ADDR + slot * TH_BYTES * 2u);
+}
+
+/* the kinds of the listed entries (after store_photo_list) */
+static void gal_kinds(void)
+{
+	uint32_t i;
+
+	for (i = 0u; i < G.n; i++)
+		G.video[i] = (uint8_t)store_is_video(G.nums[G.n - 1u - i]);
+}
+
+/* "m:ss" */
+static char *put_dur(char *q, uint32_t ms)
+{
+	uint32_t s = ms / 1000u;
+
+	q = ui_put_dec(q, s / 60u);
+	*q++ = ':';
+	*q++ = (char)('0' + (s % 60u) / 10u);
+	*q++ = (char)('0' + s % 10u);
+	*q = '\0';
+	return q;
 }
 
 /* plane (1/64 K style counts, 0 = invalid) -> 0..255 with min/max stretch; also finds extreme positions */
@@ -1659,6 +1772,33 @@ static void thumb_make(uint32_t slot, uint32_t disp)
 	uint32_t x, y;
 	uint8_t *t = thumb_px(slot);
 
+	if (G.video[disp]) {                                  /* a recording: its stored first frame, 2 x 2 averaged down to the slot */
+		struct rec_info vi;
+		uint16_t *o = vthumb_px(slot);
+
+		if (rec_info(gal_num(disp), &vi) != 0 || !vi.has_preview || rec_preview(gal_num(disp), VPREV, REC_W * REC_H) != 0) {
+			G.tstate[slot] = 2u;
+			return;
+		}
+		for (y = 0u; y < TH_H; y++) {
+			uint32_t sy = (y * (REC_H - 1u)) / TH_H;
+
+			for (x = 0u; x < TH_W; x++) {
+				uint32_t sx = (x * (REC_W - 1u)) / TH_W, k, r = 0, g = 0, b = 0;
+				uint16_t px[4];
+
+				px[0] = VPREV[sy * REC_W + sx]; px[1] = VPREV[sy * REC_W + sx + 1u];
+				px[2] = VPREV[(sy + 1u) * REC_W + sx]; px[3] = VPREV[(sy + 1u) * REC_W + sx + 1u];
+				for (k = 0; k < 4u; k++) {
+					r += px[k] >> 11; g += (px[k] >> 5) & 63u; b += px[k] & 31u;
+				}
+				o[y * TH_W + x] = (uint16_t)(((r >> 2) << 11) | ((g >> 2) << 5) | (b >> 2));
+			}
+		}
+		G.tmax[slot] = (int32_t)vi.ms;
+		G.tstate[slot] = 1u;
+		return;
+	}
 	if (store_photo_load(gal_num(disp), &SH) != 0) {
 		G.tstate[slot] = 2u;
 		return;
@@ -1687,6 +1827,7 @@ static void gal_open(void)
 	int n = store_photo_list(G.nums, GAL_MAX, &G.total);
 
 	G.n = n > 0 ? (uint32_t)n : 0u;
+	gal_kinds();
 	G.sel = 0u;
 	G.top_row = 0u;
 	G.opened = 1u;
@@ -1721,7 +1862,7 @@ static const char *photo_word(uint32_t n)
 	return n == 1u ? ui_str(S_PHOTO_WORD1) : ui_str(S_PHOTO_WORD2);
 }
 
-struct th { int x, y; uint32_t disp, slot; uint8_t state, focus, pal; char txt[20]; };
+struct th { int x, y; uint32_t disp, slot; uint8_t state, focus, pal, video; char txt[20]; };
 static struct th TH[9];                          /* the 3 x 3 grid: nine thumbnails (L11: the ninth was never drawn with 8) */
 static char gal_meta_l[56], gal_meta_r[40];
 
@@ -1737,10 +1878,18 @@ static void d_thumb(const void *arg)
 {
 	const struct th *t = arg;
 
-	if (t->state == 1u)
+	if (t->state == 1u && t->video)
+		gfx_rgb565(t->x, t->y, TH_W, TH_H, 8, vthumb_px(t->slot), TH_W, TH_H);
+	else if (t->state == 1u)
 		gfx_idx(t->x, t->y, TH_W, TH_H, 8, thumb_px(t->slot), TH_W, TH_H, pal_lut[t->pal], 0);
 	else
 		gfx_rrect(t->x, t->y, TH_W, TH_H, 8, 0xFF1D2026u, 0u, 0);
+	if (t->video) {                                       /* play badge */
+		int cx = t->x + TH_W / 2, cy = t->y + TH_H / 2 - 6;
+
+		gfx_disc(cx, cy, 16, 0x99000000u);
+		gfx_tri(cx - 5, cy - 8, cx - 5, cy + 8, cx + 9, cy, 0xF2FFFFFFu);
+	}
 	gfx_rrect(t->x, t->y, TH_W, TH_H, 8, 0u, C_HAIR, 1);
 	if (t->state == 1u && t->txt[0]) {
 		int w = gfx_text_w(FONT_F11S, t->txt) + 10;
@@ -1762,7 +1911,7 @@ static void confirm_comp(void)
 
 	if (!U.confirm)
 		return;
-	CF.title = U.confirm == 2u ? ui_str(S_DEL_ALL_CONFIRM) : ui_str(S_DEL_CONFIRM);
+	CF.title = U.confirm == 2u ? ui_str(S_DEL_ALL_CONFIRM) : (G.n && G.video[G.sel] ? ui_str(S_DEL_VID_CONFIRM) : ui_str(S_DEL_CONFIRM));
 	CF.sub = ui_str(S_DEL_SUB);
 	CF.kind = 2u;
 	plate_layout(&CF, 190);
@@ -1806,19 +1955,25 @@ static void build_gal(void)
 			t->state = G.tstate[disp];
 			t->focus = (uint8_t)(disp == G.sel);
 			t->pal = G.tpal[disp];
+			t->video = G.video[disp];
 			t->txt[0] = '\0';
-			if (t->state == 1u) {
+			if (t->state == 1u && t->video) {
+				(void)put_dur(t->txt, (uint32_t)G.tmax[disp]);
+			} else if (t->state == 1u) {
 				q = ui_put_t10(t->txt, G.tmax[disp], g_set.units, 1);
 				(void)ui_put_s(q, "°");
 			}
 			if (y >= SOFT_Y)
 				continue;
 			gfx_comp((uint16_t)(200 + nth), x - 5, y - 5, TH_W + 10, (y + TH_H + 5 < SOFT_Y ? TH_H + 10 : SOFT_Y - y + 5),
-			         hs(gfx_h(gfx_h(11u, t->state | (uint32_t)t->focus << 4 | (uint32_t)t->pal << 8 | cam.learn_seq << 16), disp), t->txt), d_thumb, t);
+			         hs(gfx_h(gfx_h(11u, t->state | (uint32_t)t->focus << 4 | (uint32_t)t->pal << 8 | cam.learn_seq << 16 | (uint32_t)t->video << 3), disp), t->txt), d_thumb, t);
 			nth++;
 		}
 	}
-	sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", ui_str(S_OPEN), ui_str(S_LONG_DELETE));
+	if (G.n)
+		sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", ui_str(S_OPEN), ui_str(S_LONG_DELETE));
+	else
+		sk_set(ui_str(S_BACK), "", "", "", "", "", "", "");
 	confirm_comp();
 	comp_softkeys();
 }
@@ -1838,6 +1993,31 @@ static void d_vimg(const void *arg)
 	gfx_idx(0, (int)THERM_Y, 320, IMG_H, 0, NORM, (int)RAW_W, (int)RAW_H, pal_lut[VW.pal], 1);
 }
 
+static void d_vvideo(const void *arg)
+{
+	char b[48], *q;
+	int w;
+
+	(void)arg;
+	gfx_fill(0, 0, 320, IMG_H + 3, 0xFF000000u);
+	if (VW.ok)
+		gfx_rgb565(0, 0, 320, (int)REC_H, 0, VPREV, (int)REC_W, (int)REC_H);       /* the first frame, as recorded */
+	gfx_disc(160, 214, 30, 0x99000000u);
+	gfx_tri(150, 198, 150, 230, 178, 214, 0xF2FFFFFFu);
+	q = ui_put_s(b, ui_str(S_VIDEO));
+	q = ui_put_s(q, " · ");
+	q = put_dur(q, VW.vms);
+	if (VW.vms) {
+		q = ui_put_s(q, " · ");
+		q = ui_put_fixed(q, (int32_t)(((uint64_t)VW.vframes * 10000u) / VW.vms), 1, 0);
+		q = ui_put_s(q, " ");
+		(void)ui_put_s(q, ui_str(S_FPS));
+	}
+	w = gfx_text_w(FONT_F13S, b) + 24;
+	gfx_rrect(160 - w / 2, 258, w, 26, 13, 0xE60E1014u, C_HAIR, 1);
+	gfx_text_c(FONT_F13S, 160, 276, C_TEXT, b);
+}
+
 static void d_vstatus(const void *arg)
 {
 	char b[40];
@@ -1845,12 +2025,27 @@ static void d_vstatus(const void *arg)
 	int x = 18;
 
 	(void)arg;
-	gfx_rrect(8, 8, 304, 30, 15, C_GLASS, C_HAIR, 1);
-	q = ui_put_s(b, "ir");
-	q = ui_put_dec(q, VW.num);
-	q = ui_put_s(q, ".bmp");
-	x += gfx_text(FONT_F12S, x, 27, C_TEXT, b) + 8;
-	x += gfx_text(FONT_F12R, x, 27, C_TEXT2, ui_str(S_PAL0 + VW.pal)) + 8;
+	gfx_rrect(8, 8, 304, 30, 15, VW.video ? 0xFF0E1014u : C_GLASS, C_HAIR, 1);   /* opaque over a video: its own recorded pill is under it */
+	if (VW.video) {
+		char d[12];
+		uint32_t n, pad;
+
+		q = ui_put_s(b, "VID_");
+		(void)ui_put_dec(d, VW.num);
+		for (n = 0; d[n]; n++)
+			;
+		for (pad = n; pad < 4u; pad++)
+			*q++ = '0';
+		q = ui_put_s(q, d);
+		(void)ui_put_s(q, ".avi");
+		x += gfx_text(FONT_F12S, x, 27, C_TEXT, b) + 8;
+	} else {
+		q = ui_put_s(b, "ir");
+		q = ui_put_dec(q, VW.num);
+		q = ui_put_s(q, ".bmp");
+		x += gfx_text(FONT_F12S, x, 27, C_TEXT, b) + 8;
+		x += gfx_text(FONT_F12R, x, 27, C_TEXT2, ui_str(S_PAL0 + VW.pal)) + 8;
+	}
 	q = ui_put_dec(b, G.sel + 1u);
 	q = ui_put_s(q, " / ");
 	(void)ui_put_dec(q, G.n);
@@ -1865,6 +2060,17 @@ static void viewer_load(void)
 
 	VW.ok = 0u;
 	VW.num = gal_num(G.sel);
+	VW.video = G.video[G.sel];
+	if (VW.video) {
+		struct rec_info vi;
+
+		if (rec_info(VW.num, &vi) == 0) {
+			VW.vms = vi.ms;
+			VW.vframes = vi.frames;
+			VW.ok = vi.has_preview && rec_preview(VW.num, VPREV, REC_W * REC_H) == 0;
+		}
+		return;
+	}
 	if (store_photo_load(VW.num, &SH) != 0)
 		return;
 	norm_plane(&SH, NORM, &VW.mxx, &VW.mxy, &VW.mnx, &VW.mny, &t0, &t1, &t2);
@@ -1883,11 +2089,19 @@ static void build_view(void)
 	char *q;
 	uint32_t h;
 
+	if (VW.video) {                                       /* a recording: its first frame, duration and rate (no playback on the camera) */
+		gfx_comp(40, 0, 0, 320, IMG_H + 3, gfx_h(gfx_h(gfx_h(33u, VW.num), VW.vms), VW.ok), d_vvideo, 0);
+		gfx_comp(41, 0, 0, 320, 44, gfx_h(gfx_h(34u, VW.num), G.sel << 8 | ui_lang() << 20), d_vstatus, 0);
+		sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", "", ui_str(S_LONG_DELETE));
+		confirm_comp();
+		comp_softkeys();
+		return;
+	}
 	if (!VW.ok) {
 		gfx_comp(40, 0, 0, 320, 480, 1u, d_page, 0);
 		gfx_comp(44, 0, 190, 320, 60, 77u, d_noph, 0);
 		VV.have = 0;
-		sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", "", "");
+		sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", "", G.n ? ui_str(S_LONG_DELETE) : "");     /* an unreadable file can still be deleted */
 		comp_softkeys();
 		return;
 	}
@@ -2067,6 +2281,17 @@ static void debug_collect(void)
 	p = ui_put_s(p, " max:");
 	(void)ui_put_dec(p, AS.ui_us_max);
 	dl_add(b);
+	{
+		uint32_t m = sd_mode();
+
+		p = ui_put_s(b, "SD: ");
+		p = ui_put_s(p, m & 1u ? "4-bit " : "1-bit ");
+		p = ui_put_s(p, m & 2u ? "50 MHz " : "12 MHz ");
+		p = ui_put_s(p, m & 4u ? "DMA" : "PIO");
+		p = ui_put_s(p, " fallbacks:");
+		(void)ui_put_dec(p, m >> 8);
+		dl_add(b);
+	}
 }
 
 static void d_lines(const void *arg)
@@ -2096,7 +2321,9 @@ static void build_debug(void)
 }
 
 #define BT_N 9
-static struct { uint16_t code[BT_N]; uint32_t n; } BT;
+/* the last key frames, runs of the same code collapsed: count, time of the first frame, gap to the entry before (the AT32's own
+ * long / repeat timing can be read off here on the device: UI_KEYS.md) */
+static struct { uint16_t code[BT_N]; uint16_t cnt[BT_N]; uint32_t t0[BT_N], t1[BT_N]; uint32_t n; } BT;
 
 static const char *mask_name(uint32_t m)
 {
@@ -2125,11 +2352,23 @@ static const char *ev_name(uint32_t e)
 
 void ui_raw_key(uint16_t code)
 {
-	uint32_t i;
+	uint32_t i, now = timer_ms();
 
-	for (i = BT_N - 1u; i > 0u; i--)
+	if (BT.n && BT.code[0] == code && BT.cnt[0] < 9999u && ((code >> 8) == 0x06u || now - BT.t1[0] < 150u)) {   /* a run of hold frames */
+		BT.cnt[0]++;
+		BT.t1[0] = now;
+		BT.n++;
+		return;
+	}
+	for (i = BT_N - 1u; i > 0u; i--) {
 		BT.code[i] = BT.code[i - 1u];
+		BT.cnt[i] = BT.cnt[i - 1u];
+		BT.t0[i] = BT.t0[i - 1u];
+		BT.t1[i] = BT.t1[i - 1u];
+	}
 	BT.code[0] = code;
+	BT.cnt[0] = 1u;
+	BT.t0[0] = BT.t1[0] = now;
 	BT.n++;
 }
 
@@ -2151,8 +2390,21 @@ static void d_btest(const void *arg)
 		p = ui_put_s(p, "  ");
 		p = ui_put_s(p, mask_name(c & 0xFFu));
 		p = ui_put_s(p, " ");
-		(void)ui_put_s(p, ev_name(c >> 8));
+		p = ui_put_s(p, ev_name(c >> 8));
+		if (BT.cnt[i] > 1u) {                                 /* a run of frames: how many, over how long */
+			p = ui_put_s(p, " x");
+			p = ui_put_dec(p, BT.cnt[i]);
+			p = ui_put_s(p, "/");
+			p = ui_put_dec(p, BT.t1[i] - BT.t0[i]);
+			p = ui_put_s(p, "ms");
+		}
 		gfx_text(FONT_F14R, 16, 90 + (int)i * 22, i ? C_TEXT2 : C_ACC, b);
+		if (i + 1u < BT_N && i + 1u < BT.n) {                 /* gap since the end of the entry before */
+			p = ui_put_s(b, "+");
+			p = ui_put_dec(p, BT.t0[i] - BT.t1[i + 1u]);
+			(void)ui_put_s(p, " ms");
+			gfx_text_r(FONT_F12R, 304, 90 + (int)i * 22, C_TEXT3, b);
+		}
 	}
 	gfx_text(FONT_F12S, 16, 310, C_TEXT, "keymap (ui_keymap)");
 	for (i = 0u; i < 4u; i++) {
@@ -2168,7 +2420,7 @@ static void d_btest(const void *arg)
 
 static void build_btest(void)
 {
-	uint32_t h = gfx_h(5u, BT.n);
+	uint32_t h = gfx_h(gfx_h(5u, BT.n), BT.t1[0]);
 
 	gfx_comp(40, 0, 0, 320, 480, h, d_btest, 0);
 	sk_set(ui_str(S_BACK), "", "", "", "", "", "", "");
@@ -2190,6 +2442,7 @@ static void gal_reload(void)
 	int n = store_photo_list(G.nums, GAL_MAX, &G.total);
 
 	G.n = n > 0 ? (uint32_t)n : 0u;
+	gal_kinds();
 	for (i = 0u; i < GAL_MAX; i++)
 		G.tstate[i] = 0u;
 	G.sel = keep < G.n ? keep : (G.n ? G.n - 1u : 0u);
@@ -2239,8 +2492,8 @@ static void live_key(uint32_t cell, uint32_t kind)
 	switch (cell) {
 	case 0u:
 		if (kind == UK_SHORT) {
-			if (AS.usb_host && !AS.usb_active) {
-				L.sel = 0u;                                           /* the first row is then "USB disk - open on the PC" */
+			if ((AS.usb_host && !AS.usb_active) || U.rec_n) {
+				L.sel = 0u;                                           /* the first row is then "clear points" / "USB disk - open on the PC" */
 				L.scroll = 0;
 			}
 			U.scr = SC_SET;
@@ -2270,8 +2523,17 @@ static void live_key(uint32_t cell, uint32_t kind)
 				else
 					ui_toast_error(S_SAVE_FAIL, S_SAVE_FAIL_SUB);
 			}
-		} else if (kind == UK_LONG) {                                 /* MARK long: clear the recorded points */
-			U.rec_n = 0u;
+		} else if (kind == UK_LONG) {                                 /* MARK long: screen recording on / off (the points: Settings) */
+			int r = app_rec_toggle();
+
+			if (r == -1)
+				ui_toast_error(S_NO_CARD, S_SAVE_FAIL_SUB);
+			else if (r == -3)
+				ui_toast_error(S_LOW_BATT, S_LOW_BATT_SUB);
+			else if (r == -7)
+				ui_toast_error(S_CARD_FAIL, S_CARD_FAIL_SUB);
+			else if (r < 0)
+				ui_toast_error(S_REC_FAIL, S_REC_FAIL_SUB);
 		}
 		break;
 	case 2u:
@@ -2347,6 +2609,11 @@ static void set_activate(void)
 	} else if (id == R_USBGO) {
 		AS.usb_start_req = 1u;                                         /* the USB screen replaces this one once the session starts */
 		AS.usb_offer = 0u;
+	} else if (id == R_CLEARPTS) {
+		U.rec_n = 0u;                                                  /* the points are gone: back to the picture */
+		L.sel = 0u;
+		U.scr = SC_LIVE;
+		gfx_invalidate();
 	} else if (id == R_TIME) {
 		time_open();
 	} else if (id == R_ABOUT) {
@@ -2446,7 +2713,7 @@ static void view_key(uint32_t cell, uint32_t kind)
 			viewer_load();
 		}
 	} else if (cell == 3u) {
-		if (kind == UK_SHORT && VW.ok)
+		if (kind == UK_SHORT && VW.ok && !VW.video)
 			VW.pal = (VW.pal + 1u) % 15u;
 		else if (kind == UK_LONG)
 			U.confirm = 1u;
@@ -2498,14 +2765,12 @@ void ui_usb_leave(void)
 	gfx_invalidate();
 }
 
-/* the two side buttons (stock palette - / +): palette on the live screen, - / + in editors and the palette sheet,
- * previous / next in the gallery, up / down in lists */
+/* the two side buttons (stock palette - / +): palette on the live screen, otherwise exactly what MARK / HOLD do there
+ * (- / + in editors and the palette sheet, previous / next in the gallery, up / down in lists) */
 static void side_key(int dir, uint32_t kind)
 {
 	uint32_t c = dir < 0 ? 1u : 2u;
 
-	if (kind == UK_LONG)
-		return;
 	switch (U.scr) {
 	case SC_LIVE:
 		g_set.palette = (uint8_t)(dir < 0 ? (g_set.palette ? g_set.palette - 1u : 14u) : (g_set.palette + 1u) % 15u);
@@ -2522,10 +2787,153 @@ static void side_key(int dir, uint32_t kind)
 	}
 }
 
-void ui_key(uint32_t cell, uint32_t kind)
+/* ---------------------------------------------------------------- keys: ONE policy for every screen (UI_KEYS.md)
+ * The AT32 reports per button 0x01 short, 0x04 long (once), 0x06 hold (repeated while the button is down) and 0x10 release. A button
+ * on a screen is exactly one of: KM_TAP (short only), KM_LONG (short + one long action), KM_REP (short + accelerating auto-repeat) -
+ * never long and repeat together, so holding a -/+ button can never also pick a preset and a long press never scrolls. The long
+ * action / the first repeat fire on the AT32's 0x04 or after K_LONG_MS / K_REP_MS of hold frames, whatever comes first; a short
+ * report that arrives after a long action or a repeat of the same press is dropped (nothing fires on the release of a long press). */
+enum { KM_NONE = 0, KM_TAP, KM_LONG, KM_REP };
+#define K_LONG_MS 600u
+#define K_REP_MS  400u
+#define K_GAP_MS  350u                                  /* no hold frame for this long: the button is up (a lost release frame) */
+
+struct kst { uint8_t down, fired, mode, pad; uint32_t t0, last, next; };
+static struct kst KS[6];
+uint32_t ui_key_stats[4];                               /* actions handed to the screens: [UK_SHORT], [UK_LONG], [UK_REPEAT] (tests read it) */
+uint32_t ui_probe[8];                                   /* tests/emu_keys.py: screen, confirm, editor zone, editor id, key modes, recorded points */
+
+/* physical cell (0 MENU, 1 MARK, 2 HOLD, 3 SAVE, 4 side left, 5 side right) -> its kind on the current screen */
+static uint32_t key_mode(uint32_t cell)
+{
+	if (cell > 5u)
+		return KM_NONE;
+	if (U.confirm)                                      /* MENU = yes, SAVE = cancel */
+		return cell == 0u || cell == 3u ? KM_TAP : KM_NONE;
+	switch (U.scr) {
+	case SC_LIVE:                                       /* menu / points, photo / clear, pause / torch, palette / range; side: palette -/+ */
+		return cell < 4u ? KM_LONG : KM_TAP;
+	case SC_SET:                                        /* SAVE long = diagnostics (developer gesture, documented) */
+		return cell == 3u ? KM_LONG : cell == 0u ? KM_TAP : KM_REP;
+	case SC_PAL:
+	case SC_ABOUT:
+	case SC_TIME:
+		return cell == 0u || cell == 3u ? KM_TAP : KM_REP;
+	case SC_EDIT:                                       /* MENU long = value <-> preset list (only where there are presets) */
+		return cell == 3u ? KM_TAP : cell == 0u ? (edit_presets() ? KM_LONG : KM_TAP) : KM_REP;
+	case SC_GAL:
+	case SC_VIEW:                                       /* MENU long = delete (asks first) */
+		return cell == 0u ? KM_LONG : cell == 3u ? KM_TAP : KM_REP;
+	case SC_USB:
+	case SC_DEBUG:
+	case SC_BTEST:
+		return cell == 3u ? KM_TAP : KM_NONE;
+	default:
+		return KM_NONE;
+	}
+}
+
+static void key_action(uint32_t cell, uint32_t kind);
+
+static void key_hold_step(uint32_t c, uint32_t now, int at32_long)
+{
+	struct kst *k = &KS[c];
+	uint32_t held = now - k->t0;
+
+	if (!k->fired) {
+		if (k->mode == KM_REP) {
+			if (at32_long || held >= K_REP_MS) {
+				k->fired = 1u;
+				k->next = now + 250u;
+				U.rep_lvl = 0u;
+				key_action(c, UK_REPEAT);
+			}
+		} else if (at32_long || held >= K_LONG_MS) {
+			k->fired = 1u;                              /* KM_TAP / KM_NONE: the press is spent, its release does nothing */
+			if (k->mode == KM_LONG)
+				key_action(c, UK_LONG);
+		}
+	} else if (k->mode == KM_REP && (int32_t)(now - k->next) >= 0) {
+		U.rep_lvl = held >= 3000u ? 2u : held >= 1500u ? 1u : 0u;      /* accelerating: 140 ms steps, after 1.5 s 60 ms, after 3 s big steps */
+		k->next = now + (held >= 1500u ? 60u : 140u);
+		key_action(c, UK_REPEAT);
+	}
+}
+
+/* every AT32 key frame of a front / side button (app.c), ev = the high byte */
+void ui_key_event(uint32_t cell, uint32_t ev, uint32_t now)
+{
+	struct kst *k;
+
+	if (cell > 5u)
+		return;
+	k = &KS[cell];
+	if (ev == 0x01u) {
+		if (k->fired && (k->down || now - k->last < K_GAP_MS))
+			return;                                     /* the short report of a press that already acted long / repeated */
+		k->down = 0u;
+		k->fired = 0u;
+		if (key_mode(cell) != KM_NONE)
+			key_action(cell, UK_SHORT);
+		return;
+	}
+	if (ev == 0x10u) {
+		if (k->down) {
+			k->down = 0u;
+			k->last = now;
+		}
+		return;
+	}
+	if (ev != 0x04u && ev != 0x06u)
+		return;
+	if (!k->down) {                                     /* a new press: its kind is fixed by the screen it started on */
+		k->down = 1u;
+		k->fired = 0u;
+		k->t0 = now;
+		k->mode = (uint8_t)key_mode(cell);
+	}
+	k->last = now;
+	key_hold_step(cell, now, ev == 0x04u);
+}
+
+/* main loop: auto-repeat steps and the long threshold run on time, not on the AT32's frame rate */
+void ui_key_tick(uint32_t now)
+{
+	uint32_t c;
+
+	for (c = 0u; c < 6u; c++) {
+		struct kst *k = &KS[c];
+
+		if (!k->down)
+			continue;
+		if (now - k->last > K_GAP_MS) {
+			k->down = 0u;                               /* no frames any more: released (a lost 0x10) */
+			continue;
+		}
+		key_hold_step(c, now, 0);
+	}
+}
+
+/* the first key after the screen was dark only wakes it: whatever that press does later is ignored */
+void ui_key_swallow(uint32_t now)
+{
+	uint32_t c;
+
+	for (c = 0u; c < 6u; c++) {
+		KS[c].down = 1u;
+		KS[c].fired = 1u;
+		KS[c].mode = KM_NONE;
+		KS[c].t0 = KS[c].last = now;
+	}
+}
+
+static void key_action(uint32_t cell, uint32_t kind)
 {
 	if (cell > 5u)
 		return;
+	ui_key_stats[kind & 3u]++;
+	if (kind != UK_REPEAT || U.rep_lvl == 0u)
+		snd_play(SND_CLICK);
 	U.latch_ms = 0u;                                    /* show the effect at once */
 	U.last_ms = 0u;
 	if (AS.usb_offer && !(U.scr == SC_LIVE && cell == 2u && kind == UK_SHORT))
@@ -2598,8 +3006,48 @@ void ui_toast_saved(uint32_t num, uint32_t fmt)
 		(void)ui_put_s(q, fmt ? ".bmp" : ".jpg");
 	}
 	(void)ui_put_sn(U.toast_text, sizeof(U.toast_text), t);
+	U.toast_sub[0] = '\0';
 	U.toast_kind = 1u;
 	U.toast_until = timer_ms() + 2000u;
+}
+
+/* a recording ended (why = enum rec_stop; 0 = repaired at start-up after a power loss): what happened, file name, duration, rate */
+void ui_rec_ended(uint32_t why)
+{
+	const struct rec_status *st = rec_status();
+	char d[12], *q;
+	uint32_t n, pad, s = st->last_ms / 1000u, fps10;
+
+	if (why == RS_BATTERY || why == RS_CARD_FULL || why == RS_CARD_ERROR) {
+		ui_toast_error(why == RS_BATTERY ? S_REC_STOP_BATT : why == RS_CARD_FULL ? S_REC_STOP_FULL : S_REC_STOP_ERR, S_VID_SAVED);
+		return;
+	}
+	if (why && !st->last_frames)
+		return;                                                    /* stopped before the first frame: nothing was kept */
+	(void)ui_put_sn(U.toast_text, sizeof(U.toast_text), ui_str(why ? S_VID_SAVED : S_VID_RECOVERED));
+	q = ui_put_s(U.toast_sub, "VID_");
+	(void)ui_put_dec(d, st->last_num);
+	for (n = 0; d[n]; n++)
+		;
+	for (pad = n; pad < 4u; pad++)
+		*q++ = '0';
+	q = ui_put_s(q, d);
+	q = ui_put_s(q, ".avi · ");
+	q = ui_put_dec(q, s / 60u);
+	*q++ = ':';
+	*q++ = (char)('0' + (s % 60u) / 10u);
+	*q++ = (char)('0' + s % 10u);
+	if (st->last_ms) {
+		fps10 = (uint32_t)(((uint64_t)st->last_frames * 10000u) / st->last_ms);
+		q = ui_put_s(q, " · ");
+		q = ui_put_fixed(q, (int32_t)fps10, 1, 0);
+		q = ui_put_s(q, " ");
+		(void)ui_put_s(q, ui_str(S_FPS));
+	}
+	if (!why)
+		(void)ui_put_sn(U.toast_sub, sizeof(U.toast_sub), ui_str(S_VID_RECOVERED_SUB));
+	U.toast_kind = 1u;
+	U.toast_until = timer_ms() + 3000u;
 }
 
 void ui_toast_error(uint32_t title_id, uint32_t sub_id)
@@ -2715,6 +3163,13 @@ int ui_frame(uint32_t now)
 	}
 	U.last_ms = now;
 	U.now = now;
+	ui_probe[0] = U.scr;
+	ui_probe[1] = U.confirm;
+	ui_probe[2] = E.zone;
+	ui_probe[3] = E.id;
+	ui_probe[5] = U.rec_n;
+	ui_probe[6] = rec_status()->on;
+	ui_probe[4] = key_mode(0u) | key_mode(1u) << 4 | key_mode(2u) << 8 | key_mode(3u) << 12 | key_mode(4u) << 16 | key_mode(5u) << 20;
 	gfx_begin();
 	switch (U.scr) {
 	case SC_LIVE:

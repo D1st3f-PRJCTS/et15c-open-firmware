@@ -90,6 +90,9 @@ CELL = [0x04, 0x01, 0x02, 0x08]                          # ui_keymap: MENU, MARK
 
 def tap(r, cell, ev=1, wait=0.3):
     r.key(ev, CELL[cell])
+    if ev == 4:                                            # a long press ends with its release frame
+        r.run_for(0.05)
+        r.key(0x10, CELL[cell])
     r.run_for(wait)
 
 
@@ -485,7 +488,7 @@ def s10():
     r.run_for(4.0)
     ps = parse_settings(blk(d, LBA_A)) or parse_settings(blk(d, LBA_B))
     assert ps and ps[1][34] == 1, "format setting not saved"
-    tapx(r, 0)                                      # done
+    tapx(r, 3)                                      # MENU: done (SAVE = back would cancel: UI_KEYS.md)
     tap(r, 3)                                       # back to live
     r.run_for(0.5)
     r.key(1, 0x01)

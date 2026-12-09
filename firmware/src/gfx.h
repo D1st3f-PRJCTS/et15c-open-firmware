@@ -38,6 +38,7 @@ void gfx_tri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t argb);
 void gfx_grad(int x, int y, int w, int h, int r, int vertical, const uint32_t *lut, uint32_t stroke);
 /* 8-bit index image scaled to w x h (bilinear on the index when smooth), through lut, rounded corners r */
 void gfx_idx(int x, int y, int w, int h, int r, const uint8_t *src, int sw, int sh, const uint32_t *lut, int smooth);
+void gfx_rgb565(int x, int y, int w, int h, int r, const uint16_t *src, int sw, int sh);
 /* ring with a 90 degree highlighted arc (spinner); phase 0..7 */
 void gfx_spinner(int cx, int cy, int r, uint32_t phase, uint32_t track, uint32_t arc);
 void gfx_disc(int cx, int cy, int r, uint32_t argb);

@@ -13,7 +13,7 @@ It boots from the microSD card; the stock firmware in SPI flash is never touched
 
 *Renders from the firmware itself (emulator, synthetic thermal image). UI languages: Ukrainian, English.*
 
-**Status: alpha.** Runs on real hardware: live 25 Hz image, centre/max/min spots, colour scale, 15 palettes, emissivity / distance / compensation, radiometric snapshots, gallery, USB mass storage, sleep, power-off, over-temperature alarm, sound. Tested on one unit (board `FR02E V2.5 2025.03.03`, module `HM-TM32-3RG`).
+**Status: alpha.** Runs on real hardware: live 25 Hz image, centre/max/min spots, colour scale, 15 palettes, emissivity / distance / compensation, radiometric snapshots, screen video recording (MJPEG/AVI), gallery, USB mass storage, sleep, power-off, over-temperature alarm, sound. Tested on one unit (board `FR02E V2.5 2025.03.03`, module `HM-TM32-3RG`).
 
 ## Install
 
@@ -24,19 +24,21 @@ It boots from the microSD card; the stock firmware in SPI flash is never touched
 
 Why the one-time image: the SoC boot ROM loads the bootloader from a raw sector at 8 KiB, not from a file.
 
-Until the release: install over USB with FEL, see [firmware/RUNBOOK.md](firmware/RUNBOOK.md).
-Developer mode: hold **MENU + Power** while switching on → FEL.
+Keep photos and update the bootloader too: [firmware/INSTALL.md](firmware/INSTALL.md) (FEL or card reader).
+Developer mode: hold **MENU + Power** while switching on → FEL. Hold **SAVE** at power-on → backup OS copy.
 
 ## Buttons
 
 | Button | Live view | Menus |
 |---|---|---|
-| MENU | menu · hold: record point | select |
-| MARK/REMOVE | snapshot · hold: clear points | ▲ / − |
-| HOLD | freeze · hold: torch | ▼ / + |
-| SAVE | next palette · hold: range | back |
+| MENU | menu · hold: add point | done / select · hold: presets (value editors) |
+| MARK/REMOVE | snapshot · hold: start/stop video | ▲ / − (hold repeats) |
+| HOLD | freeze · hold: torch | ▼ / + (hold repeats) |
+| SAVE | palettes · hold: next range | back / cancel |
 | Side keys | palette −/+ | −/+ |
 | Power | short: screen off/on · 2 s: power off | |
+
+A button has either a long action or auto-repeat, never both. Full table: [firmware/UI_KEYS.md](firmware/UI_KEYS.md).
 
 ## Hardware notes
 
@@ -56,6 +58,8 @@ Full notes with stock-firmware addresses: [docs/research](docs/research).
 Default: FLIR-style radiometric JPEG, `DCIM/ET15C/IR_NNNN.jpg` — a clean 320×427 image (no UI) plus a FLIR FFF block with the raw 256×192 data and Planck constants. Read with exiftool, flirimageextractor, [Blackbody](https://flathub.org/apps/eu.nimmerfort.blackbody) and other FLIR-compatible tools; the FLIR formula reproduces the camera's temperatures within 0.03 °C. Emissivity/distance are already applied by the module, so the FLIR fields say 1.0 / 0 to avoid a second correction; the real values are in the JPEG comment.
 
 Optional (Settings → snapshot format): stock-compatible BMP `PicS61234/ir<N>.bmp` for the stock IR-DMM tool.
+
+**Video:** hold MARK — `DCIM/ET15C/VID_NNNN.avi`, MJPEG of what the screen shows (≈10–15 fps), plays in VLC / any player. Power loss loses at most ~2 s; the next start repairs the file. Details: [firmware/VIDEO.md](firmware/VIDEO.md).
 
 Set the date once (Settings → Device → Date and time); the clock lives in the AT32.
 

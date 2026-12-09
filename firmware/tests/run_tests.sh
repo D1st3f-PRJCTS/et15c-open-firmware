@@ -29,6 +29,17 @@ $PY "$FW_DIR/tests/emu_store.py"
 echo "=== 3b3. m3 UI: every screen rendered to out/ui_*.png (design review without hardware) ==="
 $PY "$FW_DIR/tests/emu_ui.py"
 
+echo "=== 3b3b. one key policy on every screen (UI_KEYS.md): never long + auto-repeat on one button, nothing on release, long actions labelled ==="
+$PY "$FW_DIR/tests/emu_keys.py"
+
+echo "=== 3b3c. SD fast modes: 4-bit, 50 MHz high speed (CMD6), IDMAC DMA, verified, fallback to 1-bit PIO ==="
+$PY "$FW_DIR/tests/emu_sd4.py"
+
+echo "=== 3b3d. screen recording: MJPEG AVI structure (+ ffprobe / ffmpeg when installed), power loss + repair, stops, split, card full, fps estimate ==="
+cc -O2 -Wall -Wextra -Wno-unused-parameter -I"$FW_DIR/src" "$FW_DIR/tests/mjpeg_host_test.c" -o "$FW_DIR/out/mjpeg_host_test" -lm
+"$FW_DIR/out/mjpeg_host_test" 75 2 "$FW_DIR/out"
+$PY "$FW_DIR/tests/emu_rec.py"
+
 echo "=== 3b4. palette capture chain (synthetic frames -> palextract) ==="
 $PY "$FW_DIR/tests/palcap_test.py"
 

@@ -48,7 +48,12 @@ int store_settings_save(const struct settings *s);
 int store_photo_save(const struct shot_in *in, uint32_t *num);
 int store_photo_list(uint32_t *nums, uint32_t max, uint32_t *total);   /* ascending numbers */
 int store_photo_load(uint32_t num, struct shot *out);
-int store_photo_delete(uint32_t num);
+int store_photo_delete(uint32_t num);            /* the photo or video with this number (+ a video's index journal) */
+int store_is_video(uint32_t num);               /* entry of the last store_photo_list is DCIM/ET15C/VID_<NNNN>.avi */
+int store_writable(void);                       /* mounted and not locked by a failed expand */
+int store_video_create(void *fil, uint32_t *num);                  /* FIL *: next free number, FA_CREATE_NEW; 0 ok */
+int store_video_open(void *fil, uint32_t num, int tmp, uint32_t mode);   /* FIL *, FA_ mode; tmp = the index journal VID_<NNNN>.TMP */
+void store_video_tmp_remove(uint32_t num);
 int store_photo_delete_all(void);
 int store_msc_disk(struct msc_disk *d);           /* the FAT partition only (MBR entry 1, start >= LBA 2048) as a USB disk; 0 ok */
 void store_remount(void);                       /* FatFs forgets its caches and mounts again (after the host wrote to the card) */

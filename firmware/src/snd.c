@@ -121,6 +121,16 @@ void snd_init(void)
 	n += put_tone(pcm + o + n, 100u, 2000u, 2000u, 24000u, 3u);
 	n += put_silence(pcm + o + n, 240u);
 	wv[SND_ALARM].n = n; o += n;
+	/* recording on: three short rising beeps; off: two falling (different from the start / power-off chimes) */
+	wv[SND_REC_ON].off = o;
+	n = put_tone(pcm + o, 60u, 1319u, 1319u, 15000u, 3u); n += put_silence(pcm + o + n, 30u);
+	n += put_tone(pcm + o + n, 60u, 1568u, 1568u, 15000u, 3u); n += put_silence(pcm + o + n, 30u);
+	n += put_tone(pcm + o + n, 90u, 2093u, 2093u, 15000u, 3u);
+	wv[SND_REC_ON].n = n; o += n;
+	wv[SND_REC_OFF].off = o;
+	n = put_tone(pcm + o, 80u, 1568u, 1568u, 15000u, 3u); n += put_silence(pcm + o + n, 40u);
+	n += put_tone(pcm + o + n, 120u, 1047u, 1047u, 15000u, 3u);
+	wv[SND_REC_OFF].n = n; o += n;
 	dcache_clean_range(SND_RAM_ADDR, o * 2u);
 }
 

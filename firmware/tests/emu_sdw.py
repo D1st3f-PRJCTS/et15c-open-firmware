@@ -119,6 +119,22 @@ class Smhc(M.F1C100sModel):
         self.write_log = []                  # (lba, blocks) of every committed write
         self.write_hook = None               # hook(lba, data) -> (ok, data', stop): fail / tear a write, or stop the emulation right after it
         self.cid = (0x03534453, 0x4D554C41, 0x00100001, 0x12345678)
+        # 4-bit / high speed / IDMAC (the OS's sd_speed_up)
+        self.width = 1                       # the card's bus width (ACMD6)
+        self.hs = False                      # the card switched to high speed (CMD6 function 1)
+        self.cmd6_ok = True                  # SD >= 1.10: CMD6 understood (False = an SD 1.0 card: no answer)
+        self.hs_capable = True               # function 1 of group 1 supported
+        self.dat4_broken = False             # DAT1..3 not connected: 4-bit transfers fail the CRC
+        self.hs_broken = False               # 50 MHz unusable on this board / card: CRC errors
+        self.dma_broken = False              # the IDMAC never finishes
+        self.fail_next = 0                   # the next n data transfers fail with a CRC error (transient)
+        self.ccu = 0x80500001                # SMHC0 clock (CCU 0x088) as the SPL left it: 12 MHz
+        self.clock = lambda: self.t          # time base (the M3 harness points it at its own)
+        self.dma_log = []                    # (write, lba, blocks, [(buf, size), ...]) of every IDMAC transfer
+        self.pend_bits = 0                   # RISR / IDST bits that appear at pend_at (modelled transfer time)
+        self.pend_idst = 0
+        self.pend_at = 0
+        self.mu = None
 
     def v(self, msg):
         self.violations.append(msg)
@@ -156,9 +172,37 @@ class Smhc(M.F1C100sModel):
             return self.smhc_w(a - SD, val)
         if a == 0x01C20088:
             self.clk_writes.append(val)
+            self.ccu = val
         return super().mmio_w(uc, off, size, val, base)
 
+    def ccu_write(self, val):
+        self.clk_writes.append(val)
+        self.ccu = val
+
+    def bus_hz(self):
+        return {0x8002000E: 400_000, 0x80500001: 12_000_000, 0x8140030B: 50_000_000}.get(self.ccu, 12_000_000)
+
+    def link_bad(self):
+        """the data lines as the host drives them now would fail the CRC"""
+        host4 = (self.sd.get(0x0C, 0) & 3) == 1
+        if host4 != (self.width == 4):
+            return True
+        if host4 and self.dat4_broken:
+            return True
+        if self.bus_hz() > 25_000_000 and (not self.hs or self.hs_broken):
+            return True
+        return False
+
+    def _pend_due(self):
+        if self.pend_at and self.clock() >= self.pend_at:
+            self.rint_set(self.pend_bits)
+            self.sd[0x88] = self.sd.get(0x88, 0) | self.pend_idst
+            self.pend_bits = self.pend_idst = 0
+            self.pend_at = 0
+
     def smhc_r(self, o):
+        if o in (0x38, 0x88, 0x4C):
+            self._pend_due()
         if o == 0x3C:                                       # STAR
             self.star_reads += 1
             v = 0
@@ -196,6 +240,12 @@ class Smhc(M.F1C100sModel):
         if o == 0x38:                                       # RISR w1c
             self.sd[0x38] = self.sd.get(0x38, 0) & ~val
             return
+        if o == 0x88:                                       # IDST w1c
+            self.sd[0x88] = self.sd.get(0x88, 0) & ~val
+            return
+        if o == 0x80 and val & 1:                           # IDMAC soft reset
+            self.sd[0x80] = val & ~1
+            return
         if o == 0x200:                                      # FIFO write
             if not (self.sd.get(0, 0) >> 31) & 1:
                 self.v("FIFO write without GCTL AHB access")
@@ -230,6 +280,8 @@ class Smhc(M.F1C100sModel):
         r = None
         if idx == 0:
             self.state = "idle"
+            self.width = 1                                  # GO_IDLE: back to the 1-bit bus and default speed
+            self.hs = False
             if not (val & (1 << 15)) and len(self.cmds) == 1:
                 self.v("first CMD0 without the init clock sequence")
         elif idx == 8:
@@ -237,6 +289,34 @@ class Smhc(M.F1C100sModel):
         elif idx == 55:
             self.acmd = True
             r = [0x120]
+        elif idx == 6 and acmd:                             # ACMD6 SET_BUS_WIDTH
+            if self.state not in ("tran", "idle"):              # ("idle": the M3 harness starts with the card the SPL selected)
+                self.v("ACMD6 outside the transfer state")
+            self.width = 4 if (arg & 3) == 2 else 1
+            r = [0x920]
+        elif idx == 6:                                      # CMD6 SWITCH_FUNC: 64-byte status block on the data lines
+            if not self.cmd6_ok:
+                self.rint_set((1 << 1) | (1 << 8))          # SD 1.0: illegal command, no answer
+                return
+            if self.sd.get(0x10, 0) != 64 or self.sd.get(0x14, 0) != 64:
+                self.v("CMD6 without BKSR/BYCR 64")
+            st = bytearray(64)
+            st[0], st[1] = 0x00, 0x64                       # 100 mA
+            st[13] = 0x03 if self.hs_capable else 0x01      # group 1 support: function 0 (+1 = high speed)
+            want = arg & 0xF
+            sel = 1 if (want == 1 and self.hs_capable) else (0 if want in (0, 0xF) else 0xF)
+            st[16] = sel
+            if arg >> 31 and sel == 1:
+                self.hs = True
+            data = bytes(st)
+            if self.link_bad():
+                data = bytes(b ^ 0x5A for b in data)
+                self.fifo_in = bytearray(data)
+                self.rd_over = (1 << 3) | (1 << 7)
+            else:
+                self.fifo_in = bytearray(data)
+                self.rd_over = 1 << 3
+            r = [0x900]
         elif idx == 41 and acmd:
             if crc:
                 self.rint_set((1 << 1) | (1 << 6))          # R3 has no CRC: controller flags it
@@ -307,11 +387,15 @@ class Smhc(M.F1C100sModel):
 
     def data_cmd(self, idx, arg, val):
         n = self.sd.get(0x14, 0)
+        dma = bool(self.sd.get(0, 0) & (1 << 5)) and bool(self.sd.get(0x80, 0) & (1 << 7))
         if self.state not in ("tran", "idle"):
             self.v("data command while the card is deselected")
         if self.sd.get(0x10, 0) != 512 or n % 512 or n == 0:
             self.v("BKSR/BYCR %d/%d" % (self.sd.get(0x10, 0), n))
-        if not (self.sd.get(0, 0) >> 31) & 1:
+        if dma:
+            if (self.sd.get(0, 0) >> 31) & 1:
+                self.v("IDMAC transfer with GCTL bit31 (AHB access) set")
+        elif not (self.sd.get(0, 0) >> 31) & 1:
             self.v("data command without GCTL bit31")
         if (val & 0x2200) != 0x2200:
             self.v("data command without WAIT_PRE|DATA flags")
@@ -328,17 +412,89 @@ class Smhc(M.F1C100sModel):
             self.rint_set((1 << 1) | (1 << 9))
             return
         auto = (1 << 14) if multi else 0
+        bad = self.link_bad() or self.fail_next > 0
+        if self.fail_next > 0:
+            self.fail_next -= 1
+        if dma:
+            self.dma_xfer(idx in (24, 25), lba, n, auto, bad)
+            return
         if idx in (17, 18):
-            self.fifo_in = bytearray(self.disk[lba * 512:lba * 512 + n])
-            self.rd_over = (1 << 3) | auto
+            data = bytes(self.disk[lba * 512:lba * 512 + n])
+            if bad:
+                data = bytes(b ^ 0x5A for b in data)
+            self.fifo_in = bytearray(data)
+            self.rd_over = (1 << 3) | auto | ((1 << 7) if bad else 0)
         else:
+            self.wr_bad = bad
             self.fifo_out = bytearray()
             self.expect = n
             self.wr_lba = lba
             self.wr_auto = auto
 
+    def descriptors(self, n):
+        """the IDMAC chain at DLBA: [(buf, size)], checked like the hardware needs it"""
+        out, a, total, first = [], self.sd.get(0x84, 0), 0, True
+        for _ in range(4096):
+            cfg, size, buf, nxt = struct.unpack("<4I", bytes(self.mu.mem_read(a, 16)))
+            if not cfg & (1 << 31):
+                self.v("IDMAC descriptor without OWN")
+            if bool(cfg & (1 << 3)) != first:
+                self.v("IDMAC FD flag")
+            if buf & 3:
+                self.v("IDMAC buffer not word aligned: %#x" % buf)
+            if size == 0 or size > 8192:
+                self.v("IDMAC descriptor size %d (13-bit sun4i field)" % size)
+            out.append((buf, size))
+            total += size
+            first = False
+            if cfg & (1 << 2):
+                break
+            if not cfg & (1 << 4) or not nxt:
+                self.v("IDMAC chain broken")
+                break
+            a = nxt
+        if total != n:
+            self.v("IDMAC sizes %d != BYCR %d" % (total, n))
+        return out
+
+    def dma_xfer(self, write, lba, n, auto, bad):
+        des = self.descriptors(n)
+        self.dma_log.append((write, lba, n // 512, des))
+        rate = self.bus_hz() * (4 if (self.sd.get(0x0C, 0) & 3) == 1 else 1) / 8.0
+        dur = int((n / rate + 20e-6) * 24_000_000)
+        if self.dma_broken:
+            return                                          # nothing ever completes: the driver must time out and fall back
+        if not write:
+            data = bytes(self.disk[lba * 512:lba * 512 + n])
+            if bad:
+                data = bytes(b ^ 0x5A for b in data)
+            o = 0
+            for buf, size in des:
+                self.mu.mem_write(buf, data[o:o + size])
+                o += size
+            self.sd[0x4C] = n
+            self.pend_bits = (1 << 3) | auto | ((1 << 7) if bad else 0)
+            self.pend_idst = 2
+        else:
+            data = b"".join(bytes(self.mu.mem_read(buf, size)) for buf, size in des)
+            self.wr_lba, self.wr_auto, self.expect = lba, auto, n
+            self.fifo_out = bytearray(data)
+            self.wr_bad = bad
+            self.commit_write()
+            got = self.sd.get(0x38, 0)
+            self.sd[0x38] = got & ~((1 << 3) | (1 << 14) | (1 << 1) | (1 << 9) | (1 << 7))
+            self.pend_bits = got & ((1 << 3) | (1 << 14) | (1 << 1) | (1 << 9) | (1 << 7))
+            self.pend_idst = 1
+        self.pend_at = self.clock() + max(1, dur)
+
     def commit_write(self):
         data = bytes(self.fifo_out[:self.expect])
+        if getattr(self, "wr_bad", False):                  # the CRC of the data failed on the lines: the card refuses it
+            self.wr_bad = False
+            self.fifo_out = bytearray()
+            self.expect = 0
+            self.rint_set((1 << 1) | (1 << 7))
+            return
         if self.corrupt:
             data = bytes([data[0] ^ 0xFF]) + data[1:]
         stop = False

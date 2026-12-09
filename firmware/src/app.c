@@ -27,6 +27,8 @@
 #include "snd.h"
 #include "musb.h"
 #include "msc.h"
+#include "sd.h"
+#include "rec.h"
 #include "app.h"
 
 #define BUILD_ID "ET15C-OS"
@@ -245,6 +247,44 @@ int app_save_photo(uint32_t *num)
 	return r;
 }
 
+/* ------------------------------------------------------------------ screen recording (rec.c) */
+/* end a running recording (finalised on the card) with the right sound / message; why = enum rec_stop */
+void app_rec_end(uint32_t why)
+{
+	const struct rec_status *st = rec_status();
+
+	if (!st->on)
+		return;
+	rec_stop(why);
+	snd_play(SND_REC_OFF);
+	ui_rec_ended(why);
+}
+
+/* MARK long on the live screen: start / stop; 0 started or stopped, <0 refused (the UI says why) */
+int app_rec_toggle(void)
+{
+	int r;
+
+	if (rec_status()->on) {
+		app_rec_end(RS_USER);
+		return 0;
+	}
+	if (!store_present())
+		return -1;
+	if (AS.usb_active)
+		return -2;
+	if (AS.batt_crit)
+		return -3;
+	if (store_locked())
+		return -7;
+	r = rec_start();
+	if (r == 0) {
+		snd_play(SND_REC_ON);
+		A.last_input_ms = now_ms();
+	}
+	return r;
+}
+
 /* ------------------------------------------------------------------ input */
 static void handle_keys(void)
 {
@@ -259,6 +299,7 @@ static void handle_keys(void)
 			lcd_set_brightness(g_set.brightness);
 			ui_wake();
 		} else {
+			app_rec_end(RS_SLEEP);                          /* the screen goes dark: a recording of it ends */
 			AS.sleeping = 1u;
 			lcd_set_brightness(0u);
 		}
@@ -272,36 +313,29 @@ static void handle_keys(void)
 			ui_wake();
 			while (at32_pop_key(&code))
 				;
+			ui_key_swallow(now_ms());                   /* the rest of that press (hold frames, release) does nothing either */
 			return;
 		}
 	}
 	while (at32_pop_key(&code)) {
-		uint32_t ev = (uint32_t)(code >> 8), mask = code & 0xFFu, kind, cell, found = 0u;
+		uint32_t ev = (uint32_t)(code >> 8), mask = code & 0xFFu, cell, found = 0u;
 
 		ui_raw_key(code);
-		if (ev == 0x01u || ev == 0x04u)
-			snd_play(SND_CLICK);
-		if (ev == 0x01u)
-			kind = UK_SHORT;
-		else if (ev == 0x04u)
-			kind = UK_LONG;
-		else if (ev == 0x06u)
-			kind = UK_REPEAT;
-		else
-			continue;                                  /* release etc. */
 		for (cell = 0u; cell < 4u; cell++) {
 			if (ui_keymap[cell] == mask) {
 				found = 1u;
 				break;
 			}
 		}
-		if (found)
-			ui_key(cell, kind);
-		else if (mask == 0x10u)
-			ui_key(4u, kind);                              /* side button left: palette - */
-		else if (mask == 0x20u)
-			ui_key(5u, kind);                              /* side button right: palette + */
+		if (!found && mask == 0x10u)
+			cell = 4u;                                     /* side button left */
+		else if (!found && mask == 0x20u)
+			cell = 5u;                                     /* side button right */
+		else if (!found)
+			continue;
+		ui_key_event(cell, ev, now_ms());                  /* short / long / hold / release: the screen's key policy decides (UI_KEYS.md) */
 	}
+	ui_key_tick(now_ms());
 }
 
 /* ------------------------------------------------------------------ USB mass storage mode
@@ -376,6 +410,7 @@ static void usb_service(void)
 		} else if (AS.usb_start_req) {
 			AS.usb_start_req = 0u;
 			AS.usb_offer = 0u;
+			app_rec_end(RS_USB);                                /* the card goes to the PC: the recording is finalised first */
 			A.usb_state = USB_ACTIVE;
 			cam_video_pause(1);
 			AS.usb_active = 1u;
@@ -430,6 +465,7 @@ volatile uint32_t app_healthy_ms = 300000u;             /* a session this long w
 
 static void power_off(void)
 {
+	app_rec_end(RS_POWER);                              /* a running recording is finalised (index + header) before the power goes */
 	fault_run_mark(0);                                  /* R1: an orderly end - the loader must not read the next start as a crash */
 	if (!AS.usb_active)
 		(void)store_boot_ok(3);                         /* an orderly end is not a crash */
@@ -443,8 +479,8 @@ static void services(void)
 	const struct at32_state *a = at32_get_state();
 	uint32_t sleep_s = settings_sleep_s(&g_set), off_s = settings_off_s(&g_set);
 
-	if (AS.usb_active)
-		A.last_input_ms = t;                                 /* a running USB session keeps the device awake */
+	if (AS.usb_active || rec_status()->on)
+		A.last_input_ms = t;                                 /* a running USB session / recording keeps the device awake */
 	if (!AS.sleeping && sleep_s && (t - A.last_input_ms) >= sleep_s * 1000u) {
 		AS.sleeping = 1u;
 		lcd_set_brightness(0u);
@@ -481,6 +517,8 @@ static void services(void)
 		if (!A.low_since)
 			A.low_since = t ? t : 1u;
 		AS.batt_crit = (t - A.low_since) >= 60000u;
+		if (AS.batt_crit)
+			app_rec_end(RS_BATTERY);
 		if ((t - A.low_since) >= 90000u && !AS.usb_active) {
 			app_save_settings_now();
 			ui_power_off_screen();
@@ -570,6 +608,7 @@ void m1_main(void)
 #endif
 	cam_init();
 	snd_init();
+	sd_idle_hook = bg_idle;                             /* long card-busy waits (recording, photos) keep the AT32 and the camera served */
 	cam.marks[MK_APP_START] = 0u;
 	settings_defaults(&g_set);
 	ui_set_lang(g_set.lang);
@@ -660,6 +699,8 @@ void m1_main(void)
 		cam_mark(MK_SETTINGS);
 		cfg_from_settings();
 		ui_set_lang(g_set.lang);
+		if (rec_recover() > 0)                              /* a recording cut by a power loss gets its index and header */
+			ui_rec_ended(0u);
 	}
 	lcd_set_brightness(g_set.brightness);
 	wdt_arm(WDT_RUN_IDX);                               /* from here on a hung main loop ends in a reset */
@@ -705,9 +746,12 @@ void m1_main(void)
 
 			if (want != A.video_paused_by_ui) {
 				A.video_paused_by_ui = want;
+				if (want)
+					app_rec_end(RS_GALLERY);                /* the gallery reads the card and stops the picture */
 				cam_video_pause((int)want);
 			}
 		}
+		rec_service(now_ms());
 		if (!AS.sleeping) {
 			uint32_t t0 = timer_us();
 

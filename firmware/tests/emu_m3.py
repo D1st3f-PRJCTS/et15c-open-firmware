@@ -359,6 +359,8 @@ class M3Soc(M.F1C100sModel):
         if self.usb is not None and 0x01C13000 <= a < 0x01C13800:
             self.t += M.TICK_PER_ACCESS
             return self.usb.wr(a - 0x01C13000, size, val)
+        if a == 0x01C20088 and self.sdc is not None:        # SMHC0 clock: the card model needs it (4-bit / 50 MHz checks)
+            self.sdc.ccu_write(val)
         if a in (0x01C20894, 0x01C208A0, 0x01C20890):
             self._lines_update()
         if a == 0x01C02100 and (val >> 31) & 1:           # NDMA ch0 start (audio)
@@ -398,6 +400,9 @@ class Run:
         self.soc = M3Soc(**kw)
         self.mu = M.new_arm926_uc()
         self.soc.mu = self.mu
+        if self.soc.sdc is not None:                           # the IDMAC model reads / writes the descriptors and buffers in DRAM
+            self.soc.sdc.mu = self.mu
+            self.soc.sdc.clock = lambda: self.soc.t
         self.mu.mem_map(0x00000000, 0x10000)
         self.mu.mem_map(0x80000000, 0x02000000)
         self.elf = os.path.join(OUT, "m3.elf")

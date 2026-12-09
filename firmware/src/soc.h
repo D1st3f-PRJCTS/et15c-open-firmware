@@ -173,6 +173,18 @@
 #define RAW_FRAME0_ADDR 0x80560000u  /* 0x31600 B */
 #define RAW_FRAME1_ADDR 0x805A0000u  /* 0x31600 B */
 #define RAW_FRAME2_ADDR 0x80E00000u  /* third raw buffer (OS): the published frame is never captured over while a photo is saved */
+/* screen recording (rec.c) and the video entries of the gallery; the stacks sit at 0x81E80000 / 0x81F00000 (start.S) */
+#define REC_Y_ADDR      0x81000000u  /* Y plane 320 x 432 (MCU-padded screen rows 0..427) */
+#define REC_CB_ADDR     0x81022000u  /* Cb 160 x 216 */
+#define REC_CR_ADDR     0x8102B000u  /* Cr 160 x 216 */
+#define REC_JPG_ADDR    0x81040000u  /* one encoded frame, 256 KiB */
+#define REC_JPG_CAP     0x40000u
+#define REC_WB_ADDR     0x81080000u  /* the file's byte stream not yet on the card (header + preview + chunks), 1 MiB */
+#define REC_WB_CAP      0x100000u
+#define REC_IDX_ADDR    0x81180000u  /* idx1 entries, 16 B per frame, 2 MiB = 131072 frames */
+#define REC_IDX_CAP     0x200000u
+#define GAL_VTHUMB_ADDR 0x81400000u  /* RGB565 thumbnails of videos, one 94 x 125 slot per gallery entry (200) */
+#define GAL_VPREV_ADDR  0x81900000u  /* RGB565 first frame of the viewed video, 320 x 428 */
 
 #define LCD_W           320u
 #define LCD_H           480u

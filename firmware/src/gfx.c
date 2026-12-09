@@ -318,6 +318,33 @@ void gfx_idx(int x, int y, int w, int h, int r, const uint8_t *src, int sw, int 
 	}
 }
 
+/* RGB565 picture (video thumbnails / first frames), nearest-neighbour scaled into w x h, optional rounded corners */
+void gfx_rgb565(int x, int y, int w, int h, int r, const uint16_t *src, int sw, int sh)
+{
+	struct rect cr;
+	int yy, xx, m = w < h ? w : h;
+	uint32_t sx_step, sy_step;
+
+	if (r > m / 2)
+		r = m / 2;
+	if (r > MAXR)
+		r = MAXR;
+	if (!isect(&cr, x, y, w, h))
+		return;
+	sx_step = ((uint32_t)sw << 16) / (uint32_t)w;
+	sy_step = ((uint32_t)sh << 16) / (uint32_t)h;
+	for (yy = cr.y; yy < cr.y + cr.h; yy++) {
+		const uint16_t *row = src + (int)(((uint32_t)(yy - y) * sy_step) >> 16) * sw;
+
+		for (xx = cr.x; xx < cr.x + cr.w; xx++) {
+			uint32_t v = row[((uint32_t)(xx - x) * sx_step) >> 16], cv = r ? cov_rr(xx, yy, x, y, w, h, r) : 255u;
+			uint32_t rgb = (((v >> 11) * 255u / 31u) << 16) | ((((v >> 5) & 63u) * 255u / 63u) << 8) | ((v & 31u) * 255u / 31u);
+
+			bpx(P(xx, yy), rgb, cv);
+		}
+	}
+}
+
 /* ---------------------------------------------------------------- triangles (coordinates in 1/4 px) */
 static void tri4(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t argb)
 {

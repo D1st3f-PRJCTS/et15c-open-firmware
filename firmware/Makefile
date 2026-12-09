@@ -18,7 +18,7 @@ FW_SRCS = src/clk.c src/gpio.c src/timer.c src/wdt.c src/irq.c \
 
 FW_SRCS_M3 = src/clk.c src/gpio.c src/timer.c src/wdt.c src/irq.c src/uart.c src/at32.c src/dma.c src/spi1.c \
              src/defe.c src/lcd.c src/font.c src/fb.c src/mmu.c src/i2cbb.c src/cam.c src/ui.c src/strings.c src/gfx.c src/msc.c src/musb.c src/snd.c src/palette_lut.c src/font_data.c src/ui_scr.c \
-             src/settings.c src/jpeg.c src/rjpg.c src/fault.c src/store.c src/sd.c src/diskio_sd.c src/app.c src/libc.c \
+             src/settings.c src/jpeg.c src/rjpg.c src/mjpeg.c src/rec.c src/fault.c src/store.c src/sd.c src/diskio_sd.c src/app.c src/libc.c \
              third_party/fatfs/ff.c third_party/fatfs/ffunicode.c
 
 DBG_SRCS = dbg/start.S dbg/dbg_main.c dbg/dbg_at32.c dbg/dbg_pins.c dbg/dbg_i2c.c dbg/dbg_unplug.c dbg/dbg_spi.c

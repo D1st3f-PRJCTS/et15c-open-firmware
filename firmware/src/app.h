@@ -27,5 +27,7 @@ void app_set_torch(uint32_t on);
 void app_save_settings_now(void);
 int app_clock(uint8_t out[6]);            /* current date/time YY MM DD hh mm ss; 0 = clock not valid */
 void app_set_clock(const uint8_t t[6]);   /* user edited the time: AT32 0x24 + local base */
+int app_rec_toggle(void);                 /* screen recording on / off (MARK long); <0 refused: -1 no card, -2 USB, -3 battery, -7 locked, else file */
+void app_rec_end(uint32_t why);           /* stop a running recording (enum rec_stop), with sound and message */
 
 #endif

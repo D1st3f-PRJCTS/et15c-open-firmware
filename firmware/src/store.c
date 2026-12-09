@@ -35,8 +35,8 @@ void (*store_idle_hook)(void);                           /* called between SD tr
 static uint8_t exp_locked;                              /* a first-boot expand state block exists: no writes to the volume this session (E3) */
 static FATFS fs;
 static uint8_t mounted, card, raw_ok;      /* raw_ok: no partition overlaps LBA 16..2047, so the raw-area blocks may be written */
-static uint8_t blk[512] __attribute__((aligned(4)));
-static uint8_t iobuf[4096] __attribute__((aligned(4)));
+static uint8_t blk[512] __attribute__((aligned(32)));      /* 32-byte aligned: the SD driver moves it by DMA */
+static uint8_t iobuf[4096] __attribute__((aligned(32)));
 
 static uint32_t crc32(const uint8_t *p, uint32_t n)
 {
@@ -70,6 +70,7 @@ int store_open(void)
 		}
 		raw_ok = (uint8_t)ok;
 	}
+	(void)sd_speed_up();                                    /* 4-bit, 50 MHz, DMA - each verified, 1-bit PIO otherwise */
 	if (f_mount(&fs, "0:", 1) == FR_OK)
 		mounted = 1u;
 	return 0;
@@ -277,6 +278,60 @@ static void path_jpg(char *p, uint32_t num)
 	p[i++] = '.'; p[i++] = 'j'; p[i++] = 'p'; p[i++] = 'g'; p[i] = '\0';
 }
 
+/* screen recordings: 0:/DCIM/ET15C/VID_<NNNN>.avi (rec.c), the recorder's index journal VID_<NNNN>.TMP while one is open */
+static int parse_vid(const char *name, uint32_t *num, int tmp)
+{
+	uint32_t v = 0, n = 0;
+
+	if ((name[0] | 0x20) != 'v' || (name[1] | 0x20) != 'i' || (name[2] | 0x20) != 'd' || name[3] != '_')
+		return 0;
+	name += 4;
+	while (*name >= '0' && *name <= '9' && n < 9u) {
+		v = v * 10u + (uint32_t)(*name - '0');
+		name++;
+		n++;
+	}
+	if (!n || name[0] != '.' || name[4])
+		return 0;
+	if (tmp ? ((name[1] | 0x20) != 't' || (name[2] | 0x20) != 'm' || (name[3] | 0x20) != 'p')
+	        : ((name[1] | 0x20) != 'a' || (name[2] | 0x20) != 'v' || (name[3] | 0x20) != 'i'))
+		return 0;
+	*num = v;
+	return 1;
+}
+
+static void path_vid(char *p, uint32_t num, int tmp)
+{
+	static const char dir[] = JPG_DIR "/VID_";
+	uint32_t i = 0, d = 1000000000u, started = 0;
+
+	while (dir[i]) {
+		p[i] = dir[i];
+		i++;
+	}
+	while (d) {
+		uint32_t q = num / d;
+		num -= q * d;
+		if (q || started || d <= 1000u) {
+			p[i++] = (char)('0' + q);
+			started = 1u;
+		}
+		d /= 10u;
+	}
+	p[i++] = '.';
+	if (tmp) {
+		p[i++] = 'T'; p[i++] = 'M'; p[i++] = 'P';
+	} else {
+		p[i++] = 'a'; p[i++] = 'v'; p[i++] = 'i';
+	}
+	p[i] = '\0';
+}
+
+static uint32_t next_number(void);
+
+#define VID_LIST 256u
+static uint32_t vid_nums[VID_LIST], vid_n;                    /* video numbers seen by the last scan (gallery) */
+
 struct scan {
 	uint32_t *nums, max, n, cnt, best;
 };
@@ -309,7 +364,7 @@ static void scan_add(struct scan *sc, uint32_t v)
 	sc->nums[i] = v;
 }
 
-static void scan_dir(struct scan *sc, const char *dir, const char *pat, int jpg)
+static void scan_dir(struct scan *sc, const char *dir, const char *pat, int kind)          /* 0 BMP, 1 JPEG, 2 video */
 {
 	DIR dj;
 	FILINFO fno;
@@ -317,15 +372,86 @@ static void scan_dir(struct scan *sc, const char *dir, const char *pat, int jpg)
 	FRESULT fr;
 
 	for (fr = f_findfirst(&dj, &fno, dir, pat); fr == FR_OK && fno.fname[0]; fr = f_findnext(&dj, &fno))
-		if (jpg ? parse_jpg(fno.fname, &v) : parse_num(fno.fname, &v))
+		if (kind == 2 ? parse_vid(fno.fname, &v, 0) : kind ? parse_jpg(fno.fname, &v) : parse_num(fno.fname, &v)) {
 			scan_add(sc, v);
+			if (kind == 2 && vid_n < VID_LIST)
+				vid_nums[vid_n++] = v;
+		}
 	f_closedir(&dj);
 }
 
 static void scan_all(struct scan *sc)
 {
+	vid_n = 0u;
 	scan_dir(sc, PHOTO_DIR, "ir*.bmp", 0);
 	scan_dir(sc, JPG_DIR, "IR_*.jpg", 1);
+	scan_dir(sc, JPG_DIR, "VID_*.avi", 2);
+}
+
+/* the entry `num` of the last listing is a video (VID_<NNNN>.avi) */
+int store_is_video(uint32_t num)
+{
+	uint32_t i;
+
+	for (i = 0; i < vid_n; i++)
+		if (vid_nums[i] == num)
+			return 1;
+	return 0;
+}
+
+int store_writable(void)
+{
+	return mounted && !exp_locked;
+}
+
+/* a new recording: the next free number of all photos and videos, created with FA_CREATE_NEW (never overwrites); 0 ok */
+int store_video_create(void *fil, uint32_t *num)
+{
+	char path[44];
+	uint32_t n, k;
+	FRESULT fr;
+
+	if (!mounted || exp_locked)
+		return -1;
+	fr = f_mkdir(JPG_DIR0);
+	if (fr != FR_OK && fr != FR_EXIST)
+		return -2;
+	fr = f_mkdir(JPG_DIR);
+	if (fr != FR_OK && fr != FR_EXIST)
+		return -2;
+	n = next_number();
+	for (k = 0; k < 8u; k++, n++) {
+		path_vid(path, n, 0);
+		fr = f_open((FIL *)fil, path, FA_CREATE_NEW | FA_WRITE | FA_READ);
+		if (fr == FR_OK) {
+			*num = n;
+			return 0;
+		}
+		if (fr != FR_EXIST)
+			return -3;
+	}
+	return -4;
+}
+
+/* an existing recording (tmp: its index journal); mode: FatFs FA_ flags; 0 ok */
+int store_video_open(void *fil, uint32_t num, int tmp, uint32_t mode)
+{
+	char path[44];
+
+	if (!mounted || ((mode & FA_WRITE) && exp_locked))
+		return -1;
+	path_vid(path, num, tmp);
+	return f_open((FIL *)fil, path, (BYTE)mode) == FR_OK ? 0 : -2;
+}
+
+void store_video_tmp_remove(uint32_t num)
+{
+	char path[44];
+
+	if (!mounted)
+		return;
+	path_vid(path, num, 1);
+	(void)f_unlink(path);
 }
 
 /* the `max` newest (highest-numbered) photos of both formats in ascending order, *total = how many exist in all */
@@ -641,13 +767,18 @@ int store_photo_delete(uint32_t num)
 	path_of(path, num);
 	if (f_unlink(path) == FR_OK)
 		ok = 1;
+	path_vid(path, num, 0);
+	if (f_unlink(path) == FR_OK)
+		ok = 1;
+	path_vid(path, num, 1);
+	(void)f_unlink(path);
 	return ok ? 0 : -2;
 }
 
 /* files only: every ir<N>.bmp in the stock folder and every IR_<NNNN>.jpg in DCIM/ET15C, never a format. One pass over each directory (deleting the
  * entry just returned is safe with FF_FS_LOCK = 0), names that are not photos are skipped, failures are counted and reported (M9); diskio feeds the
  * watchdog per sector. */
-static uint32_t delete_all_in(const char *dir, const char *pat, int jpg)
+static uint32_t delete_all_in(const char *dir, const char *pat, int kind)          /* 0 BMP, 1 JPEG, 2 video, 3 video journal */
 {
 	DIR dj;
 	FILINFO fno;
@@ -656,7 +787,7 @@ static uint32_t delete_all_in(const char *dir, const char *pat, int jpg)
 	FRESULT fr;
 
 	for (fr = f_findfirst(&dj, &fno, dir, pat); fr == FR_OK && fno.fname[0]; fr = f_findnext(&dj, &fno)) {
-		if (!(jpg ? parse_jpg(fno.fname, &v) : parse_num(fno.fname, &v)))
+		if (!(kind >= 2 ? parse_vid(fno.fname, &v, kind == 3) : kind ? parse_jpg(fno.fname, &v) : parse_num(fno.fname, &v)))
 			continue;
 		for (i = 0; dir[i] && i < 24u; i++)
 			path[i] = dir[i];
@@ -679,6 +810,8 @@ int store_photo_delete_all(void)
 		return -1;
 	bad = delete_all_in(PHOTO_DIR, "ir*.bmp", 0);
 	bad += delete_all_in(JPG_DIR, "IR_*.jpg", 1);
+	bad += delete_all_in(JPG_DIR, "VID_*.avi", 2);
+	(void)delete_all_in(JPG_DIR, "VID_*.TMP", 3);
 	return bad ? -3 : 0;
 }
 

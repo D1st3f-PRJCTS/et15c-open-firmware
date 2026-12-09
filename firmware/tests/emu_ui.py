@@ -106,6 +106,9 @@ def tapx(r, cell, kind=SHORT, wait=0.35):
 
 def tap(r, cell, kind=SHORT, wait=0.35):
     r.key(kind, CELL[cell])
+    if kind == LONG:                                       # a long press ends with its release frame (UI_KEYS.md)
+        r.run_for(0.05)
+        r.key(0x10, CELL[cell])
     r.run_for(wait)
 
 
@@ -144,6 +147,9 @@ def scen_a():
     goto_row(r, 1)
     tapx(r, 3, SHORT)
     shot(r, "ui_edit_distance.png")
+    tapx(r, 3, LONG)                                        # MENU long: the preset list gets the focus (UI_KEYS.md)
+    tapx(r, 2, SHORT)
+    shot(r, "ui_edit_distance_presets.png")
     tapx(r, 0, SHORT)
     goto_row(r, 3)
     tapx(r, 3, SHORT)                                       # compensation
@@ -183,7 +189,14 @@ def scen_a():
     tapx(r, 0, SHORT)
     tapx(r, 2, SHORT)
     tapx(r, 3, SHORT)                                       # button test
-    r.key(SHORT, 0x04); r.key(LONG, 0x10); r.run_for(0.4)
+    r.key(SHORT, 0x04); r.run_for(0.3); r.key(LONG, 0x10); r.run_for(0.2)
+    r.key(LONG, 0x02)                                       # a held button: long, a run of hold frames, release
+    for _ in range(12):
+        r.run_for(0.04)
+        r.key(HOLD, 0x02)
+    r.run_for(0.04)
+    r.key(0x10, 0x02)
+    r.run_for(0.4)
     shot(r, "ui_buttontest.png")
     tapx(r, 0, SHORT)
     tapx(r, 0, SHORT)                                       # about -> settings
@@ -238,16 +251,43 @@ def scen_e():
     shot(r, "ui_en_settings.png")
 
 
+def scen_f():
+    print("[F] screen recording: REC chip, gallery with a video, video viewer")
+    d = photos_card(3)
+    put_settings(d, palette=5)
+    r = T.Run("F", spl=True, card=d)
+    waitlive(r)
+    tap(r, 1, LONG)                                        # MARK long: recording on
+    r.run_for(2.6)
+    shot(r, "ui_live_rec.png")
+    r.run_for(1.0)
+    tap(r, 1, LONG)                                        # off: "video saved" toast
+    r.run_for(0.6)
+    shot(r, "ui_rec_saved.png")
+    r.run_for(3.0)
+    tap(r, 0, SHORT)                                       # settings -> gallery
+    goto_row(r, 16)
+    tapx(r, 3, SHORT)
+    r.run_for(4.0)
+    shot(r, "ui_gallery_video.png")
+    tapx(r, 3, SHORT, 1.5)                                 # the newest entry (the video) in the viewer
+    shot(r, "ui_viewer_video.png")
+    tapx(r, 3, LONG)
+    shot(r, "ui_confirm_delete_video.png")
+    tapx(r, 0, SHORT)
+
+
 def main():
     scen_a()
+    scen_f()
     scen_b()
     scen_c()
     scen_d()
     scen_e()
     want = ["ui_live", "ui_live_frozen", "ui_live_points", "ui_palette", "ui_palette_next", "ui_settings", "ui_settings_scrolled",
-            "ui_settings_end", "ui_edit_emissivity", "ui_edit_emissivity_090", "ui_edit_distance", "ui_edit_comp", "ui_edit_time", "ui_edit_choice",
+            "ui_settings_end", "ui_edit_emissivity", "ui_edit_emissivity_090", "ui_edit_distance", "ui_edit_distance_presets", "ui_edit_comp", "ui_edit_time", "ui_edit_choice",
             "ui_gallery", "ui_gallery_row2", "ui_viewer", "ui_viewer_palette", "ui_confirm_delete", "ui_about", "ui_diagnostics",
-            "ui_buttontest", "ui_saved", "ui_calibrating", "ui_alarm", "ui_nosignal", "ui_en_live", "ui_en_settings"]
+            "ui_buttontest", "ui_saved", "ui_live_rec", "ui_rec_saved", "ui_gallery_video", "ui_viewer_video", "ui_confirm_delete_video", "ui_calibrating", "ui_alarm", "ui_nosignal", "ui_en_live", "ui_en_settings"]
     for n in want:
         path = os.path.join(OUTD, n + ".png")
         assert os.path.exists(path) and os.path.getsize(path) > 2000, path

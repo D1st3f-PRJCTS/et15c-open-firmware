@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-enum snd_id { SND_NONE = 0, SND_CLICK, SND_SHUTTER, SND_START, SND_POWEROFF, SND_ALARM, SND_COUNT };
+enum snd_id { SND_NONE = 0, SND_CLICK, SND_SHUTTER, SND_START, SND_POWEROFF, SND_ALARM, SND_REC_ON, SND_REC_OFF, SND_COUNT };
 
 void snd_init(void);                     /* synthesises the waveforms (RAM only, no hardware access) */
 void snd_set_enabled(int on);            /* the "Sound" setting */
