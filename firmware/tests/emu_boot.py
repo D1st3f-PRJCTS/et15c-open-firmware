@@ -7,9 +7,12 @@ Boot reason and battery behaviour of out/m3.bin (app.c: M1 low battery, M2 charg
   none     boot reason 0: power off (0x21 00), like the stock bootloader
   uncable  charge-only start, cable removed: power off after 3 s
   lowbatt  battery level 1, no charger: photo saves refused after 60 s, orderly power-off after 90 s
+  cpu600   the CPU runs at 600 MHz like stock (PLL_CPU N = 25, AHB_APB 0x00012110 = AHB 300 / APB 150): SPI1 at 50 MHz (n = 2), UART
+           dividers from APB 150, the camera and the AT32 link work
 Usage: emu_boot.py [name ...]
 """
 import os
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +38,76 @@ def t_button():
     r = T.Run("button", spl=True, status=0x24, reason=0x1998)
     r.run(lambda r: r.probe("frames") > 10, cap_s=60)
     print("   0x1998 with a charger: normal start")
+
+
+def boot_info(r):
+    w = struct.unpack("<11I", bytes(r.mu.mem_read(T.sym(r.elf, "AS_boot"), 44)))
+    return dict(spl=w[0], first=w[1], pre=w[2], post=w[3], count=w[4], keys=w[5], last_key=w[6], no_reason=w[7], reason=w[8], path=w[9], why=w[10])
+
+
+BW = dict(button=1, key=2, noreason=3, zero=4, charger=5, power_late=6)
+
+
+def backlight(r):
+    """'gpio' (PA2 output high = full), 'pwm:<duty %>' (PA2 function 3, PWM0), 'off'"""
+    cfg = (r.soc.regs.get(0x01C20800, 0) >> 8) & 7                      # PA_CFG0, pin 2
+    if cfg == 1:
+        return "gpio" if r.soc.regs.get(0x01C20810, 0) & (1 << 2) else "off"
+    if cfg == 3:
+        per = r.soc.regs.get(0x01C21004, 0)
+        return "pwm:%d" % ((per & 0xFFFF) * 100 // (((per >> 16) & 0xFFFF) + 1)) if r.soc.regs.get(0x01C21000, 0) & (1 << 4) else "off"
+    return "off"
+
+
+def t_power_usb():
+    """device report: Power pressed with a USB cable / charger attached -> the AT32 reports 0x0108 (charger) first, but key frames
+    come with the press: a normal start, not the charge screen"""
+    r = T.Run("power-usb", spl=True, status=0x24, reason=0x0108,
+              spl_res={0xB0: 0x0108, 0xB8: 0x0000, 0xBC: 1, 0xEC: 4, 0xF0: 0x0640})
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    b = boot_info(r)
+    assert b["path"] == 0 and b["why"] == BW["key"], b
+    # the last reason the AT32 sent decides as well (stock bootloader): 0x0108 first, 0x1998 at the launch
+    r = T.Run("reason-last", spl=True, status=0x24, reason=0x1998, spl_res={0xB0: 0x0108, 0xBC: 2})
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    assert boot_info(r)["path"] == 0 and boot_info(r)["why"] == BW["button"], boot_info(r)
+    print("   Power + cable (0x0108 first, key frames in the hand-over): normal start; 0x0108 then 0x1998: normal start")
+
+
+def t_charger_wake():
+    """charger plugged into a switched-off camera: 0x0108, no key -> the charge screen, visible (full backlight, battery, hint),
+    dimmed after 5 s, Power held 2 s starts the camera"""
+    r = T.Run("charger-wake", spl=True, status=0x23, reason=0x0108, spl_res={0xB0: 0x0108, 0xBC: 1}, hold_windows=((9.0, 12.0),))
+    r.run_for(2.5)
+    b = boot_info(r)
+    assert b["path"] == 1 and b["why"] == BW["charger"], b
+    assert r.probe("frames") == 0, "no camera in a charge-only start"
+    assert backlight(r) == "gpio", backlight(r)
+    assert r.ui_has(0xFF58C4FF, 110, 100, 210, 300), "no battery drawn"                 # charging segments (C_COLD)
+    r.png("ui_charge.png")
+    r.run_for(4.0)
+    assert backlight(r) == "pwm:40", backlight(r)
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    print("   charger plugged while off (0x0108, no key): charge screen with full backlight -> dimmed to 40 % (PWM) after 5 s, battery + hint "
+          "drawn (out/ui_charge.png); Power held 2 s: the camera starts")
+
+
+def t_reason_missing():
+    """no 0x23 frame during the hand-over: start normally (a dark charge screen is the worse error)"""
+    r = T.Run("no-reason", spl=True, status=0x04, reason=0, spl_res={0x0C: (1 << 9) | (1 << 15) | (1 << 19), 0xBC: 0})
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    b = boot_info(r)
+    assert b["path"] == 0 and b["why"] == BW["noreason"], b
+    print("   no boot reason at all: normal start")
+
+
+def t_power_late():
+    """charger reason and no key frames in the SPL, but Power frames reach the OS right after the start: normal start"""
+    r = T.Run("power-late", spl=True, status=0x24, reason=0x0108, spl_res={0xB0: 0x0108, 0xBC: 1}, hold_windows=((0.0, 1.2),))
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    b = boot_info(r)
+    assert b["path"] == 0 and b["why"] == BW["power_late"], b
+    print("   0x0108 without key frames in the SPL, Power frames right after the start: normal start (Power late)")
 
 
 def wait_off(r, cap_s):
@@ -185,9 +258,20 @@ def t_cycles():
     print("   10 quick on / power-off cycles: the count never survives")
 
 
+def t_cpu600():
+    r = T.Run("cpu600", spl=True, status=0x24, reason=0x1998)
+    r.run(lambda r: r.probe("frames") > 10, cap_s=60)
+    pll, cfg, ahb, ccr = (r.soc.regs.get(a, 0) for a in (0x01C20000, 0x01C20050, 0x01C20054, 0x01C06024))
+    assert ((pll >> 8) & 0x1F) + 1 == 25 and (pll & 0x30033) == 0 and (cfg >> 16) & 3 == 2 and ahb == 0x00012110, (hex(pll), hex(cfg), hex(ahb))
+    assert ccr & 0xFF == 2, hex(ccr)                                      # 300 / (2 * 3) = 50 MHz, as stock
+    print("   600 MHz (PLL_CPU %#x, AHB_APB %#x): SPI1 n=2 (50 MHz), %d camera frames, AT32 link up" % (pll | 0x10000000, ahb, r.probe("frames")))
+
+
 def main():
     print("[boot] charge-only start / low battery")
-    scen = {"charge": t_charge, "button": t_button, "none": t_none, "uncable": t_uncable, "lowbatt": t_lowbatt, "healthy": t_healthy, "orderly": t_orderly, "cycles": t_cycles}
+    scen = {"charge": t_charge, "button": t_button, "none": t_none, "uncable": t_uncable, "lowbatt": t_lowbatt, "healthy": t_healthy, "orderly": t_orderly, "cycles": t_cycles,
+            "power_usb": t_power_usb, "charger_wake": t_charger_wake, "reason_missing": t_reason_missing, "power_late": t_power_late,
+            "cpu600": t_cpu600}
     for n in (sys.argv[1:] or list(scen)):
         scen[n]()
     print("emu_boot: ALL OK")

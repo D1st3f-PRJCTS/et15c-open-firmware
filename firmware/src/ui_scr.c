@@ -10,6 +10,7 @@
 #include "store.h"
 #include "sd.h"
 #include "rec.h"
+#include "vplay.h"
 #include "fb.h"
 #include "ui.h"
 #include "gfx.h"
@@ -56,6 +57,8 @@ static struct {
 	uint32_t frozen_btn;
 	uint32_t closing;
 	uint32_t rep_lvl;                           /* auto-repeat speed of the step being delivered: 0, 1 (faster), 2 (big steps) */
+	uint32_t side;                              /* the key being handled is a side button (the video viewer steps frames with them) */
+	uint32_t vkey_ms;                           /* video viewer: last key (the controls show for 3 s while playing) */
 } U;
 
 /* ---------------------------------------------------------------- palettes (approximation of the module's 15 LUTs)
@@ -321,10 +324,13 @@ static void d_battery(int xr, int yc, const struct live_view *v, const char *pct
 		gfx_text(FONT_F12R, x + 22 + 4, yc + 4, C_TEXT, pct);
 }
 
+/* the status pill: right to left the battery, the REC chip (recording), then from the left palette, range, emissivity and the
+ * PAUSED / PC chips and the torch dot - each only while it still fits, so nothing is ever drawn over the battery or the REC chip
+ * (device frame 2026-12-09: the REC timer ran under the battery). Emissivity goes first, then the range text. */
 static void d_status(const void *arg)
 {
 	const struct live_view *v = arg;
-	int x = 18;
+	int x = 18, lim, w_bat, w_paused = 0, w_usb = 0, w_eps, w_rng, need;
 
 	if (v->alarm) {
 		gfx_rrect(8, 8, 304, 30, 15, 0xD178120Cu, C_HAIR, 1);
@@ -333,32 +339,46 @@ static void d_status(const void *arg)
 		return;
 	}
 	gfx_rrect(8, 8, 304, 30, 15, C_GLASS, C_HAIR, 1);
+	w_bat = 22 + (v->pct[0] ? gfx_text_w(FONT_F12R, v->pct) + 4 : 0);
+	lim = 302 - w_bat - 8;                                    /* everything else ends left of this */
+	if (v->rec) {
+		int w = 18 + gfx_text_w(FONT_F12S, v->rec_t) + 8, rx = lim - w;
+
+		gfx_rrect(rx, 13, w, 20, 10, 0x59000000u, 0u, 0);
+		gfx_disc(rx + 10, 23, 5, 0xFFFF3B30u);
+		gfx_text(FONT_F12S, rx + 20, 27, C_TEXT, v->rec_t);
+		lim = rx - 6;
+	}
+	if (v->frozen)
+		w_paused = gfx_text_w(FONT_F11S, ui_str(S_PAUSED)) + 12 + 8;
+	if (v->usb)
+		w_usb = gfx_text_w(FONT_F11S, ui_str(S_USB_CHIP)) + 12 + 8;
+	w_rng = gfx_text_w(FONT_F12R, v->rng) + 8;
+	w_eps = gfx_text_w(FONT_F12R, v->eps) + 8;
 	x += gfx_text(FONT_F12S, x, 27, C_TEXT, v->status_l) + 8;
-	x += gfx_text(FONT_F12R, x, 27, C_TEXT2, v->rng) + 8;
-	x += gfx_text(FONT_F12R, x, 27, C_TEXT2, v->eps) + 8;
-	if (v->frozen) {
-		int w = gfx_text_w(FONT_F11S, ui_str(S_PAUSED)) + 12;
+	need = w_paused + w_usb + (v->torch ? 14 : 0);            /* the chips have priority over the two texts */
+	if (x + w_rng + w_eps + need <= lim) {
+		x += gfx_text(FONT_F12R, x, 27, C_TEXT2, v->rng) + 8;
+		x += gfx_text(FONT_F12R, x, 27, C_TEXT2, v->eps) + 8;
+	} else if (x + w_rng + need <= lim) {
+		x += gfx_text(FONT_F12R, x, 27, C_TEXT2, v->rng) + 8;
+	}
+	if (v->frozen && x + w_paused - 8 <= lim) {
+		int w = w_paused - 8;
 
 		gfx_rrect(x, 14, w, 18, 9, 0x40FFB224u, 0u, 0);
 		gfx_text(FONT_F11S, x + 6, 27, C_ACC, ui_str(S_PAUSED));
 		x += w + 8;
 	}
-	if (v->usb) {
-		int w = gfx_text_w(FONT_F11S, ui_str(S_USB_CHIP)) + 12;
+	if (v->usb && x + w_usb - 8 <= lim) {
+		int w = w_usb - 8;
 
 		gfx_rrect(x, 14, w, 18, 9, 0x4058C4FFu, 0u, 0);
 		gfx_text(FONT_F11S, x + 6, 27, C_COLD, ui_str(S_USB_CHIP));
 		x += w + 8;
 	}
-	if (v->torch) {
+	if (v->torch && x + 8 <= lim)
 		gfx_disc(x + 4, 23, 4, C_ACC);
-		x += 14;
-	}
-	if (v->rec) {                                         /* recording: red dot + mm:ss, right of everything else */
-		gfx_rrect(x - 2, 13, 62, 20, 10, 0x59000000u, 0u, 0);
-		gfx_disc(x + 8, 23, 5, 0xFFFF3B30u);
-		gfx_text(FONT_F12S, x + 18, 27, C_TEXT, v->rec_t);
-	}
 	d_battery(302, 23, v, v->pct);
 }
 
@@ -1691,7 +1711,7 @@ static struct {
 
 static struct shot SH;                          /* the photo being processed / viewed */
 static uint8_t *const NORM = (uint8_t *)(uintptr_t)GAL_NORM_ADDR;       /* 192x256 index image of SH */
-static struct { int32_t ctr, mx, mn; int16_t mxx, mxy, mnx, mny; uint32_t pal, num, ok, video, vms, vframes; } VW;
+static struct { int32_t ctr, mx, mn; int16_t mxx, mxy, mnx, mny; uint32_t pal, num, ok, video, vms, vframes, prev; } VW;
 static uint16_t *const VPREV = (uint16_t *)(uintptr_t)GAL_VPREV_ADDR;     /* the viewed video's first frame */
 
 static uint32_t gal_num(uint32_t disp)
@@ -1993,6 +2013,33 @@ static void d_vimg(const void *arg)
 	gfx_idx(0, (int)THERM_Y, 320, IMG_H, 0, NORM, (int)RAW_W, (int)RAW_H, pal_lut[VW.pal], 1);
 }
 
+/* the player's controls: a play badge while paused, the time and a progress bar at the bottom of the picture */
+static void d_vbadge(const void *arg)
+{
+	(void)arg;
+	gfx_disc(160, 214, 30, 0x99000000u);
+	gfx_tri(150, 198, 150, 230, 178, 214, 0xF2FFFFFFu);
+}
+
+static void d_vbar(const void *arg)
+{
+	char b[40], *q;
+	uint32_t pos = vplay_pos_ms(), dur = vplay_dur_ms();
+	int w = 296, fill = dur ? (int)(((uint64_t)pos * (uint32_t)w) / dur) : 0;
+
+	(void)arg;
+	gfx_rrect(8, 396, 304, 30, 15, 0xB30E1014u, C_HAIR, 1);
+	q = put_dur(b, pos);
+	q = ui_put_s(q, " / ");
+	(void)put_dur(q, dur);
+	gfx_text(FONT_F12S, 20, 415, C_TEXT, b);
+	if (!vplay_playing())
+		gfx_text_r(FONT_F12R, 300, 415, C_TEXT2, ui_str(S_PAUSED));
+	gfx_fill(12, 424, w, 2, 0x40FFFFFFu);
+	if (fill > 0)
+		gfx_fill(12, 424, fill, 2, C_ACC);
+}
+
 static void d_vvideo(const void *arg)
 {
 	char b[48], *q;
@@ -2000,10 +2047,8 @@ static void d_vvideo(const void *arg)
 
 	(void)arg;
 	gfx_fill(0, 0, 320, IMG_H + 3, 0xFF000000u);
-	if (VW.ok)
+	if (VW.prev)
 		gfx_rgb565(0, 0, 320, (int)REC_H, 0, VPREV, (int)REC_W, (int)REC_H);       /* the first frame, as recorded */
-	gfx_disc(160, 214, 30, 0x99000000u);
-	gfx_tri(150, 198, 150, 230, 178, 214, 0xF2FFFFFFu);
 	q = ui_put_s(b, ui_str(S_VIDEO));
 	q = ui_put_s(q, " · ");
 	q = put_dur(q, VW.vms);
@@ -2061,16 +2106,23 @@ static void viewer_load(void)
 	VW.ok = 0u;
 	VW.num = gal_num(G.sel);
 	VW.video = G.video[G.sel];
-	if (VW.video) {
+	if (VW.video) {                                       /* the player: frame 0 on the thermal layer, paused */
 		struct rec_info vi;
+		int have = rec_info(VW.num, &vi) == 0;
 
-		if (rec_info(VW.num, &vi) == 0) {
+		VW.vms = VW.vframes = 0u;
+		if (have) {
 			VW.vms = vi.ms;
 			VW.vframes = vi.frames;
-			VW.ok = vi.has_preview && rec_preview(VW.num, VPREV, REC_W * REC_H) == 0;
 		}
+		VW.ok = vplay_open(VW.num) == 0;
+		if (VW.ok && vplay_dur_ms())
+			VW.vms = vplay_dur_ms();
+		VW.prev = !VW.ok && have && vi.has_preview && rec_preview(VW.num, VPREV, REC_W * REC_H) == 0;   /* not playable: the stored first frame */
+		U.vkey_ms = U.now;
 		return;
 	}
+	vplay_close();
 	if (store_photo_load(VW.num, &SH) != 0)
 		return;
 	norm_plane(&SH, NORM, &VW.mxx, &VW.mxy, &VW.mnx, &VW.mny, &t0, &t1, &t2);
@@ -2089,10 +2141,21 @@ static void build_view(void)
 	char *q;
 	uint32_t h;
 
-	if (VW.video) {                                       /* a recording: its first frame, duration and rate (no playback on the camera) */
-		gfx_comp(40, 0, 0, 320, IMG_H + 3, gfx_h(gfx_h(gfx_h(33u, VW.num), VW.vms), VW.ok), d_vvideo, 0);
-		gfx_comp(41, 0, 0, 320, 44, gfx_h(gfx_h(34u, VW.num), G.sel << 8 | ui_lang() << 20), d_vstatus, 0);
-		sk_set(ui_str(S_BACK), "", GI_LEFT, "", GI_RIGHT, "", "", ui_str(S_LONG_DELETE));
+	if (VW.video) {                                       /* a recording: played on the thermal layer, the UI layer only carries the controls */
+		uint32_t pos = vplay_pos_ms() / 1000u, playing = (uint32_t)vplay_playing();
+
+		if (!VW.ok) {
+			gfx_comp(40, 0, 0, 320, IMG_H + 3, gfx_h(33u, VW.num), d_vvideo, 0);            /* unreadable: the stored first frame if any */
+		} else {
+			if (!playing || U.now - U.vkey_ms < 3000u)
+				gfx_comp(41, 0, 0, 320, 44, gfx_h(gfx_h(34u, VW.num), G.sel << 8 | ui_lang() << 20), d_vstatus, 0);
+			if (!playing)
+				gfx_comp(42, 130, 184, 60, 60, 35u, d_vbadge, 0);
+			uint32_t fill = vplay_dur_ms() ? (uint32_t)(((uint64_t)vplay_pos_ms() * 296u) / vplay_dur_ms()) : 0u;
+
+			gfx_comp(43, 8, 396, 304, 32, gfx_h(gfx_h(gfx_h(36u, pos | playing << 24 | ui_lang() << 28), vplay_dur_ms()), fill), d_vbar, 0);
+		}
+		sk_set(ui_str(S_BACK), "", ui_str(S_M5S), "", ui_str(S_P5S), "", playing ? ui_str(S_PAUSE_V) : ui_str(S_PLAY), ui_str(S_LONG_DELETE));
 		confirm_comp();
 		comp_softkeys();
 		return;
@@ -2282,6 +2345,45 @@ static void debug_collect(void)
 	(void)ui_put_dec(p, AS.ui_us_max);
 	dl_add(b);
 	{
+		static const char *const path[3] = { "normal", "charge", "off" };
+		static const char *const why[7] = { "?", "0x1998", "key", "no reason", "reason 0", "charger", "Power late" };
+		const struct boot_info *bi = &AS_boot;
+
+		p = ui_put_s(b, "Boot ");
+		p = ui_put_hex(p, bi->first, 4);
+		p = ui_put_s(p, "/");
+		p = ui_put_hex(p, bi->pre, 4);
+		p = ui_put_s(p, "/");
+		p = ui_put_hex(p, bi->post, 4);
+		p = ui_put_s(p, " n");
+		p = ui_put_dec(p, bi->count);
+		p = ui_put_s(p, " keys ");
+		p = ui_put_dec(p, bi->keys);
+		dl_add(b);
+		p = ui_put_s(b, "  last key 0x");
+		p = ui_put_hex(p, bi->last_key, 4);
+		p = ui_put_s(p, " -> ");
+		p = ui_put_s(p, path[bi->path < 3u ? bi->path : 0u]);
+		p = ui_put_s(p, " (");
+		p = ui_put_s(p, why[bi->why < 7u ? bi->why : 0u]);
+		(void)ui_put_s(p, ")");
+		dl_add(b);
+	}
+	{
+		static const char *const ord[4] = { "UYVY", "YUYV", "VYUY", "YVYU" };
+		uint32_t k;
+
+		p = ui_put_s(b, "YUV vs DEFE: ");
+		p = ui_put_s(p, cam.yuv_order < 4u ? ord[cam.yuv_order] : "-");
+		for (k = 0; k < 4u; k++) {
+			p = ui_put_s(p, k ? "/" : " err ");
+			p = ui_put_dec(p, cam.yuv_err[k]);
+		}
+		p = ui_put_s(p, " learned 0x");
+		(void)ui_put_hex(p, cam.learn_mask, 4);
+		dl_add(b);
+	}
+	{
 		uint32_t m = sd_mode();
 
 		p = ui_put_s(b, "SD: ");
@@ -2316,7 +2418,14 @@ static void build_debug(void)
 	for (i = 0u; i < dln; i++)
 		h = hs(h, DL[i]);
 	gfx_comp(40, 0, 0, 320, 480, h, d_lines, 0);
-	sk_set(ui_str(S_BACK), "", "", "", "", "", "", "");
+	if (U.now < U.toast_until) {                             /* the dump's result */
+		PT.title = U.toast_text;
+		PT.sub = U.toast_kind == 1u ? U.toast_sub : ui_str(U.toast_sub_id);
+		PT.kind = U.toast_kind == 1u ? 1u : 2u;
+		plate_layout(&PT, 300);
+		gfx_comp(20, PT.x, PT.y, PT.w, PT.h, hs(hs(13u, PT.title), PT.sub), d_toast, &PT);
+	}
+	sk_set(ui_str(S_BACK), "", "", "", "", "", ui_str(S_DUMP), "");
 	comp_softkeys();
 }
 
@@ -2471,6 +2580,7 @@ static void confirm_key(uint32_t cell, uint32_t kind)
 				gal_reload();
 			}
 		} else if (which == 1u && G.n) {
+			vplay_close();                                         /* a video being viewed is open */
 			if (!AS.batt_crit)
 				(void)store_photo_delete(gal_num(G.sel));
 			gal_reload();
@@ -2698,7 +2808,18 @@ static void gal_key(uint32_t cell, uint32_t kind)
 
 static void view_key(uint32_t cell, uint32_t kind)
 {
+	if (VW.video && VW.ok && cell != 0u && kind != UK_LONG) {    /* the player: MENU play / pause, MARK / HOLD -/+ 5 s, side keys one frame */
+		U.vkey_ms = U.now;
+		if (cell == 3u && kind == UK_SHORT)
+			vplay_toggle();
+		else if ((cell == 1u || cell == 2u) && U.side)
+			vplay_step(cell == 1u ? -1 : 1);
+		else if (cell == 1u || cell == 2u)
+			vplay_seek_ms(cell == 1u ? -5000 : 5000);
+		return;
+	}
 	if (cell == 0u && kind == UK_SHORT) {
+		vplay_close();
 		U.scr = SC_GAL;
 		gal_fix_scroll();
 		gfx_invalidate();
@@ -2771,6 +2892,7 @@ static void side_key(int dir, uint32_t kind)
 {
 	uint32_t c = dir < 0 ? 1u : 2u;
 
+	U.side = 1u;
 	switch (U.scr) {
 	case SC_LIVE:
 		g_set.palette = (uint8_t)(dir < 0 ? (g_set.palette ? g_set.palette - 1u : 14u) : (g_set.palette + 1u) % 15u);
@@ -2785,6 +2907,7 @@ static void side_key(int dir, uint32_t kind)
 	case SC_ABOUT: about_key(c, kind); break;
 	default: break;
 	}
+	U.side = 0u;
 }
 
 /* ---------------------------------------------------------------- keys: ONE policy for every screen (UI_KEYS.md)
@@ -2824,8 +2947,9 @@ static uint32_t key_mode(uint32_t cell)
 	case SC_GAL:
 	case SC_VIEW:                                       /* MENU long = delete (asks first) */
 		return cell == 0u ? KM_LONG : cell == 3u ? KM_TAP : KM_REP;
+	case SC_DEBUG:                                      /* MENU: save the debug frame (app_debug_dump) */
+		return cell == 3u || cell == 0u ? KM_TAP : KM_NONE;
 	case SC_USB:
-	case SC_DEBUG:
 	case SC_BTEST:
 		return cell == 3u ? KM_TAP : KM_NONE;
 	default:
@@ -2966,6 +3090,23 @@ static void key_action(uint32_t cell, uint32_t kind)
 		if (cell == 0u && kind == UK_SHORT) {
 			U.scr = dbg_from == SC_ABOUT ? SC_ABOUT : SC_LIVE;
 			gfx_invalidate();
+		} else if (cell == 3u && kind == UK_SHORT && U.scr == SC_DEBUG) {
+			uint32_t n = 0u;
+
+			if (app_debug_dump(&n) == 0) {                     /* the toast names the file */
+				char *q = ui_put_s(U.toast_text, "DBG_");
+
+				*q++ = (char)('0' + n / 1000u); *q++ = (char)('0' + (n / 100u) % 10u);
+				*q++ = (char)('0' + (n / 10u) % 10u); *q++ = (char)('0' + n % 10u);
+				(void)ui_put_s(q, ".BIN");
+				U.toast_sub[0] = '\0';
+				(void)ui_put_s(U.toast_sub, ui_str(S_DUMP_SUB));
+				U.toast_kind = 1u;
+				U.toast_until = timer_ms() + 3000u;
+			} else {
+				ui_toast_error(S_SAVE_FAIL, S_SAVE_FAIL_SUB);
+			}
+			gfx_invalidate();
 		}
 		break;
 	}
@@ -3068,24 +3209,45 @@ void ui_wake(void)
 	U.last_ms = 0u;
 }
 
-void ui_charge_screen(uint32_t level, int charging)
-{
-	static struct plate P;
-	static char t[64];
-	char *q = ui_put_sn(t, sizeof(t), ui_str(charging ? S_CHARGING : S_BATTERY));
+/* the charge-only start: a big battery (level in fifths; while charging the segments above the level fill one after the other),
+ * the level in %, the start hint. Redrawn every 500 ms by app.c (phase = the animation step) */
+static struct { uint32_t level, charging, phase; char title[64]; } CH;
 
-	if ((uint32_t)(q - t) + 12u < sizeof(t)) {
-		q = ui_put_s(q, " ");
-		q = ui_put_dec(q, (level > 5u ? 5u : level) * 20u);
+static void d_charge(const void *arg)
+{
+	int i, x = 110, y = 120, w = 100, h = 170, seg = (h - 16) / 5, lit;
+
+	(void)arg;
+	gfx_fill(0, 0, 320, 480, C_BG);
+	gfx_rrect(x + w / 2 - 18, y - 12, 36, 14, 4, C_TEXT2, 0u, 0);                  /* the battery's cap */
+	gfx_rrect(x, y, w, h, 14, 0u, C_TEXT2, 3);
+	lit = (int)CH.level;
+	if (CH.charging && lit < 5)
+		lit += (int)(CH.phase % (uint32_t)(6 - lit));                            /* the animation: fill up to full, then again */
+	for (i = 0; i < 5; i++) {
+		uint32_t col = i < (int)CH.level ? (CH.charging ? C_COLD : (CH.level <= 1u ? C_HOT : C_OK)) : (i < lit ? 0x8058C4FFu : 0xFF1D2026u);
+
+		gfx_rrect(x + 8, y + h - 8 - (i + 1) * seg + 3, w - 16, seg - 6, 6, col, 0u, 0);
+	}
+	gfx_text_c(FONT_F22S, 160, 340, C_TEXT, CH.title);
+	gfx_text_c(FONT_F14R, 160, 372, C_TEXT2, ui_str(S_CHARGE_HINT));
+}
+
+void ui_charge_screen(uint32_t level, int charging, uint32_t phase)
+{
+	char *q;
+
+	CH.level = level > 5u ? 5u : level;
+	CH.charging = (uint32_t)charging;
+	CH.phase = phase;
+	q = ui_put_sn(CH.title, sizeof(CH.title), ui_str(charging ? S_CHARGING_T : S_BATTERY));
+	if ((uint32_t)(q - CH.title) + 12u < sizeof(CH.title)) {
+		q = ui_put_s(q, " · ");
+		q = ui_put_dec(q, CH.level * 20u);
 		(void)ui_put_s(q, " %");
 	}
-	P.title = t;
-	P.sub = ui_str(S_CHARGE_HINT);
-	P.kind = 3u;
-	plate_layout(&P, 214);
 	gfx_begin();
-	gfx_comp(1, 0, 0, 320, 480, 1u, d_page, 0);
-	gfx_comp(2, P.x, P.y, P.w, P.h, 2u, d_plate, &P);
+	gfx_comp(1, 0, 0, 320, 480, gfx_h(gfx_h(hs(1u, CH.title), CH.level | CH.charging << 4), charging ? phase : 0u), d_charge, 0);
 	gfx_flush();
 }
 

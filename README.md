@@ -13,7 +13,7 @@ It boots from the microSD card; the stock firmware in SPI flash is never touched
 
 *Renders from the firmware itself (emulator, synthetic thermal image). UI languages: Ukrainian, English.*
 
-**Status: alpha.** Runs on real hardware: live 25 Hz image, centre/max/min spots, colour scale, 15 palettes, emissivity / distance / compensation, radiometric snapshots, screen video recording (MJPEG/AVI), gallery, USB mass storage, sleep, power-off, over-temperature alarm, sound. Tested on one unit (board `FR02E V2.5 2025.03.03`, module `HM-TM32-3RG`).
+**Status: alpha.** Runs on real hardware: live 25 Hz image, centre/max/min spots, colour scale, 15 palettes, emissivity / distance / compensation, radiometric snapshots, screen video recording (MJPEG/AVI) with on-device playback, gallery, USB mass storage, sleep, power-off, over-temperature alarm, sound. Tested on one unit (board `FR02E V2.5 2025.03.03`, module `HM-TM32-3RG`).
 
 ## Install
 
@@ -59,7 +59,7 @@ Default: FLIR-style radiometric JPEG, `DCIM/ET15C/IR_NNNN.jpg` — a clean 320×
 
 Optional (Settings → snapshot format): stock-compatible BMP `PicS61234/ir<N>.bmp` for the stock IR-DMM tool.
 
-**Video:** hold MARK — `DCIM/ET15C/VID_NNNN.avi`, MJPEG of what the screen shows (≈10–15 fps), plays in VLC / any player. Power loss loses at most ~2 s; the next start repairs the file. Details: [firmware/VIDEO.md](firmware/VIDEO.md).
+**Video:** hold MARK — `DCIM/ET15C/VID_NNNN.avi`, MJPEG of what the screen shows (~20–25 fps at 600 MHz), plays in VLC / any player. Power loss loses at most ~2 s; the next start repairs the file. Details: [firmware/VIDEO.md](firmware/VIDEO.md).
 
 Set the date once (Settings → Device → Date and time); the clock lives in the AT32.
 

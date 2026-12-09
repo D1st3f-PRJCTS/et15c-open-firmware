@@ -37,6 +37,7 @@
 #include "store.h"
 #include "settings.h"
 #include "mjpeg.h"
+#include "gfx.h"
 #include "ff.h"
 
 #define REC_QUALITY 75u
@@ -306,11 +307,6 @@ static inline uint32_t blend(uint32_t u, uint32_t t)
 	return rb | g;
 }
 
-static inline uint32_t luma(uint32_t p)
-{
-	return (19595u * ((p >> 16) & 0xFFu) + 38470u * ((p >> 8) & 0xFFu) + 7471u * (p & 0xFFu) + 32768u) >> 16;
-}
-
 static inline uint16_t rgb565(uint32_t p)
 {
 	return (uint16_t)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu));
@@ -318,72 +314,138 @@ static inline uint16_t rgb565(uint32_t p)
 
 static const uint32_t zero_row[THERM_W];                 /* "no thermal layer" (screen row 0): black under the UI */
 
-/* luma contributions 0.299 / 0.587 / 0.114 << 16 (+ rounding in the R table): Y = (YT[r] + YT[256 + g] + YT[512 + b]) >> 16 */
-static uint32_t YT[768];
-static uint32_t line[2][REC_W];                           /* the two composed rows of the pair being converted */
+/* MCUs (16 x 16) that a UI component touches (gfx_rects): only there the UI layer is read and blended; bit mx of ovl[my] */
+static uint32_t ovl[REC_HP / 16u];
+static struct rect ovr[GFX_MAXC];
 
-static void yt_init(void)
+static void overlay_mask(void)
 {
-	uint32_t i;
+	int n = gfx_rects(ovr, GFX_MAXC), i;
+	uint32_t my;
 
-	if (YT[767])
-		return;
-	for (i = 0; i < 256u; i++) {
-		YT[i] = 19595u * i + 32768u;
-		YT[256u + i] = 38470u * i;
-		YT[512u + i] = 7471u * i;
+	for (my = 0; my < REC_HP / 16u; my++)
+		ovl[my] = n < 0 ? 0xFFFFFu : 0u;                         /* more components than expected: blend everywhere */
+	for (i = 0; i < n; i++) {
+		int x0 = ovr[i].x, y0 = ovr[i].y, x1 = x0 + ovr[i].w, y1 = y0 + ovr[i].h;
+		uint32_t bits;
+
+		if (x0 < 0)
+			x0 = 0;
+		if (y0 < 0)
+			y0 = 0;
+		if (x1 > (int)REC_W)
+			x1 = (int)REC_W;
+		if (y1 > (int)REC_H)
+			y1 = (int)REC_H;                                     /* the soft-key bar is not recorded */
+		if (x1 <= x0 || y1 <= y0)
+			continue;
+		bits = (0xFFFFFFFFu >> (31u - (uint32_t)(x1 - 1) / 16u)) & ~((1u << ((uint32_t)x0 / 16u)) - 1u);
+		for (my = (uint32_t)y0 / 16u; my <= (uint32_t)(y1 - 1) / 16u; my++)
+			ovl[my] |= bits;
 	}
 }
 
-/* one screen row: the UI layer blended over the thermal row (or black), luma out; the composed pixels kept for the chroma pass */
-__attribute__((optimize("O3"))) static void row_luma(const uint32_t *u, const uint32_t *t, uint32_t *o, uint8_t *yo)
+/* Y = 0.299 R + 0.587 G + 0.114 B with 9-bit weights, R and B in one multiply: (R << 16 | B) * (58 << 16 | 153) has R * 153 + B * 58 in
+ * its upper half (B * 153 < 2^16 never carries). Chroma of a 2 x 2 group from its sums (JFIF full range, the luma just computed):
+ * Cb = 128 + 0.5643 (B - Y), Cr = 128 + 0.7133 (R - Y); R and B of four pixels add up in one word (16 bits apart, no carries). */
+#define YK ((58u << 16) | 153u)
+#define PIX(p, yo, srb, sy) do {                                                     \
+		uint32_t rb_ = (p) & 0xFF00FFu, y_;                                  \
+		y_ = ((((p) << 16) >> 24) * c301 + 256u + ((rb_ * YK) >> 16)) >> 9; \
+		(yo) = (uint8_t)y_;                                                  \
+		srb += rb_;                                                          \
+		sy += y_;                                                            \
+	} while (0)
+
+/* RGB in gamut keeps both >= 0; the rounding of Y can push pure blue / red to 256 */
+static inline uint8_t cclamp(int32_t v)
 {
-	const uint32_t *yt = YT;
-	uint32_t x;
+	return (uint8_t)(v > 255 ? 255 : v);
+}
 
-	for (x = 0; x < REC_W; x++) {
-		uint32_t a = u[x], p = t[x];
+#define CHROMA(srb, sy, cb, cr) do {                                                                                \
+		*(cb) = cclamp((((int32_t)((srb) & 0x3FFu) - (int32_t)(sy)) * c2311 + (128 << 14) + 8192) >> 14);   \
+		*(cr) = cclamp((((int32_t)((srb) >> 16) - (int32_t)(sy)) * c2922 + (128 << 14) + 8192) >> 14);      \
+	} while (0)
 
-		if (a >> 24)
-			p = blend(a, p);
-		o[x] = p;
-		yo[x] = (uint8_t)((yt[(p >> 16) & 0xFFu] + yt[256u + ((p >> 8) & 0xFFu)] + yt[512u + (p & 0xFFu)]) >> 16);
+/* n pixels (even) of two rows, thermal picture only; Y rows yo and yo + REC_W */
+__attribute__((optimize("O3"))) static void run_th(const uint32_t *t0, const uint32_t *t1, uint8_t *yo, uint8_t *cb, uint8_t *cr, uint32_t n)
+{
+	const uint32_t *e = t0 + n;
+	uint32_t c301 = 301u;
+	int32_t c2311 = 2311, c2922 = 2922;
+
+	__asm__("" : "+r"(c301), "+r"(c2311), "+r"(c2922));                  /* multiplies, not chains of shift-adds */
+	while (t0 < e) {
+		uint32_t srb = 0u, sy = 0u, p;
+
+		p = t0[0]; PIX(p, yo[0], srb, sy);
+		p = t0[1]; PIX(p, yo[1], srb, sy);
+		p = t1[0]; PIX(p, yo[REC_W], srb, sy);
+		p = t1[1]; PIX(p, yo[REC_W + 1u], srb, sy);
+		CHROMA(srb, sy, cb, cr);
+		cb++;
+		cr++;
+		t0 += 2;
+		t1 += 2;
+		yo += 2;
 	}
 }
 
-/* 2 x 2 chroma of two composed rows; the sums are built on packed pixels (R and B 16 bits apart: four 8-bit values never carry) */
-__attribute__((optimize("O3"))) static void row_chroma(const uint32_t *l0, const uint32_t *l1, uint8_t *cb, uint8_t *cr)
+/* the same with the UI layer blended over the picture (straight alpha; most UI pixels are 0 or 255) */
+__attribute__((optimize("O3"))) static void run_ui(const uint32_t *u0, const uint32_t *u1, const uint32_t *t0, const uint32_t *t1, uint8_t *yo,
+                                                   uint8_t *cb, uint8_t *cr, uint32_t n)
 {
-	uint32_t x;
+	const uint32_t *e = t0 + n;
+	uint32_t c301 = 301u;
+	int32_t c2311 = 2311, c2922 = 2922;
 
-	for (x = 0; x < REC_W; x += 2u) {
-		uint32_t a = l0[x], b = l0[x + 1u], c = l1[x], d = l1[x + 1u];
-		uint32_t rb = (a & 0xFF00FFu) + (b & 0xFF00FFu) + (c & 0xFF00FFu) + (d & 0xFF00FFu);
-		uint32_t g = ((a >> 8) & 0xFFu) + ((b >> 8) & 0xFFu) + ((c >> 8) & 0xFFu) + ((d >> 8) & 0xFFu);
-		int32_t sr = (int32_t)(rb >> 16), sb = (int32_t)(rb & 0x3FFu), sg = (int32_t)g;
+	__asm__("" : "+r"(c301), "+r"(c2311), "+r"(c2922));
+	while (t0 < e) {
+		uint32_t srb = 0u, sy = 0u, p;
 
-		cb[x >> 1] = (uint8_t)((-11059 * sr - 21709 * sg + (sb << 15) + (128 << 18) + (1 << 17)) >> 18);
-		cr[x >> 1] = (uint8_t)(((sr << 15) - 27439 * sg - 5329 * sb + (128 << 18) + (1 << 17)) >> 18);
+		p = blend(u0[0], t0[0]); PIX(p, yo[0], srb, sy);
+		p = blend(u0[1], t0[1]); PIX(p, yo[1], srb, sy);
+		p = blend(u1[0], t1[0]); PIX(p, yo[REC_W], srb, sy);
+		p = blend(u1[1], t1[1]); PIX(p, yo[REC_W + 1u], srb, sy);
+		CHROMA(srb, sy, cb, cr);
+		cb++;
+		cr++;
+		u0 += 2;
+		u1 += 2;
+		t0 += 2;
+		t1 += 2;
+		yo += 2;
 	}
 }
 
-/* the screen (rows 0..427, MCU-padded to 432 by repeating row 427) -> Y / Cb / Cr planes */
+/* the screen (rows 0..427, MCU-padded to 432 by repeating row 427) -> Y / Cb / Cr planes, in pairs of rows; per MCU row the UI layer is
+ * only read in the MCU columns a component touches */
 __attribute__((noinline)) static void compose(void)
 {
 	const uint32_t *ui = (const uint32_t *)(uintptr_t)fb_ui_front_addr();
-	uint32_t tha = fb_therm_front_addr(), y, k;
-	const uint32_t *th = (const uint32_t *)(uintptr_t)tha;
+	const uint32_t *th = (const uint32_t *)(uintptr_t)fb_therm_front_addr();
+	uint32_t y;
 
-	yt_init();
-	dcache_inv_range(tha, FB_THERM_SIZE);                        /* written by the DEFE (DMA): no stale lines of an older frame */
+	overlay_mask();
+	dcache_flush_all();                                          /* the thermal buffer was written by the DEFE (DMA): no stale lines */
 	for (y = 0; y < REC_HP; y += 2u) {
-		for (k = 0; k < 2u; k++) {
-			uint32_t r = y + k < REC_H ? y + k : REC_H - 1u;
-			const uint32_t *t = (r >= THERM_Y && r < THERM_Y + THERM_H) ? th + (r - THERM_Y) * THERM_W : zero_row;
+		uint32_t r0 = y < REC_H ? y : REC_H - 1u, r1 = y + 1u < REC_H ? y + 1u : REC_H - 1u, m = ovl[y >> 4], x = 0u;
+		const uint32_t *t0 = r0 >= THERM_Y ? th + (r0 - THERM_Y) * THERM_W : zero_row, *t1 = r1 >= THERM_Y ? th + (r1 - THERM_Y) * THERM_W : zero_row;
+		const uint32_t *u0 = ui + r0 * LCD_W, *u1 = ui + r1 * LCD_W;
+		uint8_t *y0 = PY + y * REC_W, *cb = PCB + (y >> 1) * (REC_W / 2u), *cr = PCR + (y >> 1) * (REC_W / 2u);
 
-			row_luma(ui + r * LCD_W, t, line[k], PY + (y + k) * REC_W);
+		while (x < REC_W) {                                        /* runs of MCU columns with / without UI */
+			uint32_t on = (m >> (x >> 4)) & 1u, e = x + 16u;
+
+			while (e < REC_W && ((m >> (e >> 4)) & 1u) == on)
+				e += 16u;
+			if (on)
+				run_ui(u0 + x, u1 + x, t0 + x, t1 + x, y0 + x, cb + (x >> 1), cr + (x >> 1), e - x);
+			else
+				run_th(t0 + x, t1 + x, y0 + x, cb + (x >> 1), cr + (x >> 1), e - x);
+			x = e;
 		}
-		row_chroma(line[0], line[1], PCB + (y >> 1) * (REC_W / 2u), PCR + (y >> 1) * (REC_W / 2u));
 	}
 }
 

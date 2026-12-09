@@ -47,5 +47,5 @@ Hardware facts that shape the scope:
 - Must never block the video: commands to the module are queued and sent between frames.
 
 ## Performance / robustness
-- CPU may be raised (stock app runs 600 MHz) only with a stability test.
+- CPU at 600 MHz exactly like the stock app (PLL_CPU 0x90001800, AHB 300 / APB 150 MHz).
 - Every wait bounded; the device must never freeze.

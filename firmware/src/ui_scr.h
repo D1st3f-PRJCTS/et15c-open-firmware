@@ -25,7 +25,7 @@ int ui_frame(uint32_t now_ms);            /* builds the components, renders what
 void ui_toast_saved(uint32_t num, uint32_t fmt);     /* fmt 0 = IR_<NNNN>.jpg, 1 = ir<N>.bmp */
 void ui_toast_error(uint32_t title_id, uint32_t sub_id);
 void ui_rec_ended(uint32_t why);          /* toast after a recording (enum rec_stop; 0 = repaired after a power loss) */
-void ui_charge_screen(uint32_t level, int charging);   /* "charging" plate of the charge-only start (boot reason: charger / USB) */
+void ui_charge_screen(uint32_t level, int charging, uint32_t phase);   /* the charge-only start (charger wake, no key): battery, %, hint */
 void ui_card_prep_screen(uint32_t secs);   /* plate "preparing the card" with the seconds so far (first-boot expand) */
 void ui_power_off_screen(void);           /* draws "power off" immediately */
 void ui_wake(void);                       /* screen woke from sleep */

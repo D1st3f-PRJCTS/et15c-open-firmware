@@ -397,6 +397,7 @@ class Run:
         ocr = kw.pop("ocr", 0xC0FF8000)                       # OCR the SPL left (bit 30 = block addressing; 0x80FF8000 = SDSC byte addressing)
         reason = kw.pop("reason", 0x1998)                   # AT32 boot reason handed over by the SPL (0x1998 = button, 0x0108 = charger / USB, 0 = none)
         self.bmp = kw.pop("bmp", False)                     # photo format BMP (the default is the radiometric JPEG)
+        spl_res = kw.pop("spl_res", {})                     # further SPL results-block words {offset: value} (boot reason first/post/count, key frames)
         self.soc = M3Soc(**kw)
         self.mu = M.new_arm926_uc()
         self.soc.mu = self.mu
@@ -416,6 +417,8 @@ class Run:
             for off, val in ((0x00, 0x31424453), (0x0C, (1 << 9) | (1 << 15)), (0xB4, reason), (0xD4, self.soc.status),
                              (0xD8, 0xC8), (0x120, 0x314C5053), (0x124, 11), (0x128, 0), (0x148, ocr), (0x14C, 0x1234), (0x158, 106000),
                              (0x15C, 472000)):
+                struct.pack_into("<I", blk, off, val)
+            for off, val in spl_res.items():
                 struct.pack_into("<I", blk, off, val)
             self.mu.mem_write(0xAC00, bytes(blk))
             self.soc.launch_t = -int(0.5 * HZ)               # the module was started by the SPL's launch

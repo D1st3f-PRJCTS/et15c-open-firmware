@@ -97,6 +97,10 @@ struct cam {
 	uint16_t learned[15][64];
 	uint32_t learn_mask;          /* bit p: ramp of palette p is known */
 	uint32_t learn_seq;           /* +1 whenever a ramp was learned or loaded */
+	/* the module's YUV422 byte order, found by matching the frame against the DEFE's own output (learn_service):
+	 * 0 UYVY, 1 YUYV, 2 VYUY, 3 YVYU (= the DEFE pixel-sequence code; 0x112 configures 2); 0xFF = not checked yet */
+	uint32_t yuv_order;
+	uint32_t yuv_err[4];          /* mean |RGB - DEFE output| per channel x 10 for each order, the last check */
 };
 extern struct cam cam;
 

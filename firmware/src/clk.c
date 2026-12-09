@@ -76,3 +76,19 @@ void clk_set_video_390m(void)
 			;
 	}
 }
+
+int clk_set_cpu_mhz(uint32_t mhz)
+{
+	uint32_t n = mhz / 24u, k = 2000000u;
+
+	if (n < 8u || n > 32u)
+		return -2;
+	wr(CCU_CPU_CFG, (rd(CCU_CPU_CFG) & ~0x30000u) | 0x10000u);           /* the CPU on the 24 MHz oscillator while the PLL relocks */
+	wr(CCU_PLL_CPU, (rd(CCU_PLL_CPU) & 0xFFFCE0CCu) | 0x80000000u | ((n - 1u) << 8));
+	while (!(rd(CCU_PLL_CPU) & (1u << 28)) && --k)
+		;
+	if (!k)
+		return -1;
+	wr(CCU_CPU_CFG, (rd(CCU_CPU_CFG) & ~0x30000u) | 0x20000u);
+	return 0;
+}

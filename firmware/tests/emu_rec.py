@@ -13,7 +13,10 @@ Screen recording of out/m3.bin (src/rec.c, src/mjpeg.c) on the emulated camera w
   split      the file size limit (shrunk for the test): the recording goes on in the next file, every file valid
   full       little free space (FSInfo): the recording stops by itself before the card is full, the file is valid
   perf       instructions per frame (compose / encode / write) counted in the emulator -> CPU time and fps estimates
-Usage: emu_rec.py [basic|powerloss|stops|split|full|perf ...]
+  play       the gallery's video player (src/vplay.c, src/mjdec.c): opening shows frame 0 on the thermal layer (= ffmpeg's decode),
+             MENU plays (frames advance, the controls hide), HOLD / MARK seek +/- 5 s, the side buttons step one frame (paused), SAVE
+             goes back and the camera's buffer is on the layer again; instructions per decoded frame -> fps estimate
+Usage: emu_rec.py [basic|powerloss|stops|split|full|perf|play ...]
 """
 import os
 import struct
@@ -330,10 +333,15 @@ class Profile:
         self.cnt = {k: 0 for k in roots}
         self.calls = {k: 0 for k in roots}
         self.cur = None
-        for k, (a, b) in self.rng.items():
-            r.mu.hook_add(UC_HOOK_CODE, self.enter, user_data=k, begin=a, end=a)
-        r.mu.hook_add(UC_HOOK_BLOCK, self.block)
+        self.hooks = [r.mu.hook_add(UC_HOOK_CODE, self.enter, user_data=k, begin=a, end=a) for k, (a, b) in self.rng.items()]
+        self.hooks.append(r.mu.hook_add(UC_HOOK_BLOCK, self.block))
         r.mu.ctl_flush_tb()                                     # code translated before the hooks existed must see them
+
+    def stop(self):
+        for h in self.hooks:
+            self.r.mu.hook_del(h)
+        self.hooks = []
+        self.r.mu.ctl_flush_tb()
 
     def enter(self, uc, addr, size, k):
         if self.cur is None:
@@ -351,6 +359,39 @@ class Profile:
         self.cnt[self.cur] += size // 4
 
 
+class Flat:
+    """flat profile: instructions per function symbol (local ones included) while armed"""
+
+    def __init__(self, r):
+        import bisect
+        self.bisect = bisect
+        out = subprocess.check_output([T.TC + "nm", "-S", "--size-sort", r.elf], text=True)
+        syms = []
+        for ln in out.splitlines():
+            q = ln.split()
+            if len(q) == 4 and q[2].lower() == "t":
+                syms.append((int(q[0], 16), int(q[0], 16) + int(q[1], 16), q[3]))
+        syms.sort()
+        self.starts = [a for a, _, _ in syms]
+        self.syms = syms
+        self.hist = {}
+        self.on = False
+        r.mu.hook_add(UC_HOOK_BLOCK, self.block)
+        r.mu.ctl_flush_tb()
+
+    def block(self, uc, addr, size, ud):
+        if self.on:
+            self.hist[addr] = self.hist.get(addr, 0) + size // 4
+
+    def by_fn(self):
+        out = {}
+        for a, n in self.hist.items():
+            i = self.bisect.bisect_right(self.starts, a) - 1
+            nm = self.syms[i][2] if i >= 0 and a < self.syms[i][1] else "?"
+            out[nm] = out.get(nm, 0) + n
+        return sorted(out.items(), key=lambda kv: -kv[1])
+
+
 def t_perf():
     """instructions per recorded frame, by stage (a function and everything it calls)"""
     r, d = boot("rec-perf")
@@ -358,11 +399,16 @@ def t_perf():
     t0 = r.soc.t
     r.run_for(2.0)
     ui_idle = pr.cnt["ui_frame"] / ((r.soc.t - t0) / T.HZ)      # UI instructions per (emulated) second: <= 25 redraws (40 ms throttle)
+    flat = Flat(r) if os.environ.get("FLAT") else None
     mark_long(r)
     c0 = dict(pr.cnt)
     k0 = dict(pr.calls)
     t0 = r.soc.t
+    if flat:
+        flat.on = True
     r.run_for(4.0)
+    if flat:
+        flat.on = False
     ui_rec = (pr.cnt["ui_frame"] - c0["ui_frame"]) / ((r.soc.t - t0) / T.HZ)
     mark_long(r)
     r.run_for(0.5)
@@ -376,6 +422,11 @@ def t_perf():
           "UI %.2f M instructions per second while recording (%.2f M idle); %.1f KB per frame" % (
               fr, per["compose"] / 1e6, per["mj_rows"] / 1e6, (per["mj_begin"] + per["mj_end"]) / 1e3, io / 1e3, ui_rec / 1e6, ui_idle / 1e6,
               avg_kb))
+    if flat:
+        k1 = pr.calls["mj_begin"] - k0["mj_begin"]
+        print("     flat profile over %d encoded frames (instructions per frame):" % k1)
+        for nm, n in flat.by_fn()[:25]:
+            print("       %-28s %9.0f" % (nm, n / max(1, k1)))
     rows = []
     for mhz in (408, 600):
         for cpi in (1.5, 2.2):
@@ -390,9 +441,169 @@ def t_perf():
     return per, ui_rec, rows
 
 
+VPLAY_FB = (0x81A00000, 0x81A90000)
+
+
+def vp(r):
+    """vplay.c VP: open, frames, period_us, dur_ms, cur, target, decoding, playing, t0_ms, f0, shown, fb0, fb1, back"""
+    w = struct.unpack("<14I", bytes(r.mu.mem_read(T.sym(r.elf, "VP"), 56)))
+    return dict(zip(("open", "frames", "period_us", "dur_ms", "cur", "target", "decoding", "playing", "t0_ms", "f0", "shown", "fb0", "fb1",
+                     "back"), w))
+
+
+def therm_fb(r):
+    return (r.soc.regs.get(0x01E60850, 0) >> 3) | ((r.soc.regs.get(0x01E60860, 0) & 7) << 29)
+
+
+def frames_rgb(data):
+    """every frame of the AVI decoded by ffmpeg (rgb24, 320 x 428)"""
+    with tempfile.TemporaryDirectory() as t:
+        path = os.path.join(t, "v.avi")
+        open(path, "wb").write(data)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", os.path.join(t, "all.rgb")], check=True)
+        raw = open(os.path.join(t, "all.rgb"), "rb").read()
+    fs = 320 * 428 * 3
+    return [raw[i:i + fs] for i in range(0, len(raw), fs)]
+
+
+def shown_rgb(r):
+    """the thermal layer as the DEBE shows it (picture rows 1..427) -> rgb24"""
+    px = bytes(r.mu.mem_read(therm_fb(r), 320 * 427 * 4))
+    out = bytearray(320 * 427 * 3)
+    out[0::3], out[1::3], out[2::3] = px[2::4], px[1::4], px[0::4]
+    return bytes(out)
+
+
+def match(r, ref, k):
+    """psnr of the shown picture against ffmpeg's frame k (rows 1..427), and how far that is below the best matching frame (the emulated
+    scene stands still: only the REC timer and the like change, so several frames can match equally well)"""
+    got = shown_rgb(r)[::97]
+    q = [psnr(got, f[320 * 3:][::97]) for f in ref]
+    return q[k], max(q) - q[k]
+
+
+def t_play():
+    r, d = boot("rec-play")
+    mark_long(r)
+    r.run_for(9.0)
+    mark_long(r)
+    r.run_for(1.0)
+    v = vids(d)
+    name = list(v)[0]
+    p, _ = check_file(name, v[name])
+    ref = frames_rgb(v[name])
+    period = p["scale"] * 1000000 // p["rate"]
+    cam_fb = therm_fb(r)
+    assert cam_fb in (0x80300000, 0x80390000), hex(cam_fb)
+    r.key(1, 0x04)                                              # MENU: settings
+    r.run_for(0.4)
+    S.goto_row(r, 16)
+    S.tapx(r, 3)                                                # the gallery (newest first: the video)
+    r.run_for(1.5)
+    pr = Profile(r, ["mjd_begin", "mjd_rows"])
+    pv = Profile(r, ["vplay_service"])
+    S.tapx(r, 3)                                                # MENU: open it in the viewer
+    r.run_for(0.8)
+    st = vp(r)
+    assert st["open"] and st["frames"] == p["frames"] and st["cur"] == 0 and not st["playing"], st
+    assert therm_fb(r) in VPLAY_FB, hex(therm_fb(r))
+    q0, gap = match(r, ref, 0)
+    assert q0 > 35.0 and gap < 0.3, (q0, gap)
+    r.png("vplay_paused.png")
+    assert "видалити" in sk_line2(r, 0) + sk_line2(r, 3), (sk_line2(r, 0), sk_line2(r, 3))
+    # play: frames advance at the recorded rate, the top pill hides after 3 s
+    c0, k0 = dict(pr.cnt), dict(pr.calls)
+    v0 = dict(pv.cnt)
+    t_key = r.soc.t
+    S.tapx(r, 3)
+    r.run_for(0.2)
+    assert vp(r)["playing"], vp(r)
+    t0 = r.soc.t
+    sh0 = vp(r)["shown"]
+    r.run_for(4.0)
+    st = vp(r)
+    dt = (r.soc.t - t0) / T.HZ
+    played = st["shown"] - sh0
+    dt_play = (r.soc.t - t_key) / T.HZ                            # the key is handled within a few ms of its frame
+    dec = {k: pr.cnt[k] - c0[k] for k in pr.cnt}
+    svc = pv.cnt["vplay_service"] - v0["vplay_service"]
+    begins = pr.calls["mjd_begin"] - k0["mjd_begin"]
+    per_frame = (dec["mjd_begin"] + dec["mjd_rows"]) / max(1, begins)
+    per_frame_all = svc / max(1, played)
+    expect = dt_play * 1e6 / period
+    assert st["playing"] and expect - 3 <= st["cur"] <= expect + 1, (st["cur"], expect)
+    assert played >= dt * 1e6 / period - 3, (played, dt * 1e6 / period)
+    q, gap = match(r, ref, st["cur"])
+    assert q > 35.0 and gap < 0.3, (q, gap, st["cur"])
+    r.png("vplay_playing.png")
+    pr.stop()
+    pv.stop()
+    # pause; HOLD +5 s, MARK -5 s; side buttons one frame
+    S.tapx(r, 3)
+    r.run_for(0.4)
+    st = vp(r)
+    assert not st["playing"], st
+    f = st["cur"]
+    S.tapx(r, 2)                                                # HOLD: +5 s
+    r.run_for(0.6)
+    want = min(p["frames"] - 1, f + 5000 * 1000 // period)
+    st = vp(r)
+    assert st["cur"] == want, (st["cur"], want)
+    q, gap = match(r, ref, want)
+    assert q > 35.0 and gap < 0.3, (q, gap, want)
+    S.tapx(r, 1)                                                # MARK: -5 s
+    r.run_for(0.6)
+    assert vp(r)["cur"] == max(0, want - 5000 * 1000 // period), vp(r)
+    k = vp(r)["cur"]
+    r.key(1, 0x20)                                              # side right: next frame
+    r.run_for(0.4)
+    r.key(1, 0x20)
+    r.run_for(0.4)
+    r.key(1, 0x10)                                              # side left: previous frame
+    r.run_for(0.4)
+    assert vp(r)["cur"] == k + 1, (vp(r)["cur"], k)
+    q, gap = match(r, ref, k + 1)
+    assert q > 35.0 and gap < 0.3, (q, gap, k + 1)
+    # play to the end from 5 s in: it stops on the last frame; MENU again starts from the beginning
+    step = 5000 * 1000 // period
+    S.tapx(r, 1)
+    S.tapx(r, 1)
+    S.tapx(r, 2)                                                # 0 -> 5 s
+    r.run_for(0.4)
+    assert vp(r)["cur"] == min(step, p["frames"] - 1), (vp(r), step)
+    S.tapx(r, 3)
+    r.run_for((p["frames"] - step) * period / 1e6 + 1.5)
+    st = vp(r)
+    assert not st["playing"] and st["cur"] == p["frames"] - 1, st
+    S.tapx(r, 3)
+    r.run_for(0.3)
+    st = vp(r)
+    assert st["playing"] and st["cur"] <= 0.65e6 / period + 2, st            # again from the start (0.65 s ago)
+    # SAVE: back to the gallery, the camera's buffer on the layer again, the file closed
+    S.tapx(r, 0)
+    r.run_for(0.5)
+    assert not vp(r)["open"] and therm_fb(r) in (0x80300000, 0x80390000), (vp(r), hex(therm_fb(r)))
+    S.tapx(r, 0)
+    S.tapx(r, 0)
+    r.run_for(1.5)
+    assert therm_fb(r) in (0x80300000, 0x80390000)
+    print("   %s (%d frames, %.2f fps): frame 0 on the thermal layer = ffmpeg's (%.1f dB); played %.1f s: %d frames shown, on time "
+          "(frame %d), matches ffmpeg; +5 s / -5 s / side +1 +1 -1 land on the right frames; stops at the end, MENU restarts; SAVE "
+          "puts the camera's buffer back" % (name, p["frames"], p["rate"] / p["scale"], q0, dt, played, vp(r)["cur"] if False else st["cur"]))
+    print("   decode: %.2f M instructions per frame (mjd_begin + mjd_rows, %d frames), %.2f M per shown frame with the card read "
+          "and the flip (vplay_service)" % (per_frame / 1e6, begins, per_frame_all / 1e6))
+    for mhz in (408, 600):
+        for cpi in (1.5, 2.0):
+            ms = per_frame_all * cpi / (mhz * 1e3)
+            print("     ESTIMATE %d MHz, CPI %.1f: %.1f ms per frame -> up to %.0f fps decoded (the main loop and UI take the rest)"
+                  % (mhz, cpi, ms, 1000.0 / ms))
+    return per_frame, per_frame_all
+
+
 def main():
     print("[rec] screen recording: MJPEG AVI on the card")
-    scen = {"basic": t_basic, "powerloss": t_powerloss, "stops": t_stops, "battery": t_battery, "split": t_split, "full": t_full, "perf": t_perf}
+    scen = {"basic": t_basic, "powerloss": t_powerloss, "stops": t_stops, "battery": t_battery, "split": t_split, "full": t_full, "perf": t_perf,
+            "play": t_play}
     for n in (sys.argv[1:] or list(scen)):
         scen[n]()
     print("emu_rec: ALL OK")

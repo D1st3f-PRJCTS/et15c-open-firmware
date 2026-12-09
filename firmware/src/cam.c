@@ -28,9 +28,9 @@ _Static_assert(offsetof(struct cam, frames) == 0x00 && offsetof(struct cam, stro
                offsetof(struct cam, state) == 0x28 && offsetof(struct cam, gap_ms) == 0x2C &&
                offsetof(struct cam, qn) == 0x30 && offsetof(struct cam, i2c_recov) == 0x34 &&
                offsetof(struct cam, last_strobe_ms) == 0x38, "cam probe block layout");
-const volatile uint32_t cam_layout[4] = {
+const volatile uint32_t cam_layout[6] = {
 	offsetof(struct cam, calib_stall_last_ms), offsetof(struct cam, calib_interval_last_ms),
-	offsetof(struct cam, calib_avg10_ms), offsetof(struct cam, marks),
+	offsetof(struct cam, calib_avg10_ms), offsetof(struct cam, marks), offsetof(struct cam, learned), offsetof(struct cam, yuv_order),
 };
 
 static volatile uint8_t cap_state;    /* 0 idle, 1 SPI/NDMA payload running */
@@ -878,25 +878,76 @@ static void cam_bringup(uint32_t now)
 
 /* ---- palette ramps learned at run time ----
  * The module's auto-scaled picture maps the frame's raw min..max onto the palette (tools/palextract.py does the same offline
- * from captured files). Pair every pixel's raw temperature (+0x1600) with its YUV colour (+0x19600), average per raw bin, keep
- * 64 bins. Runs in the main loop on the newest completed capture buffer (not touched by the next capture for ~40 ms) and is
- * dropped if two more captures finished meanwhile. Once per palette; the result is cached on the card by the application. */
+ * from captured files). The colour of every raw pixel is taken from the DEFE's own output of that frame - the picture on the
+ * screen, which is right by definition - at the pixel's scaled position, and averaged per raw bin (64 bins). No assumption about
+ * the module's YUV byte order (the earlier versions converted the YUV themselves and got the order wrong: device 2026-12-09, the
+ * scale of Fusion 1 showed purple-grey-green). Runs in the main loop on the published frame: its raw buffer and the displayed
+ * DEFE output stay until the next publish; a publish meanwhile = try again. Once per palette; cached on the card by app.c.
+ * The same pass checks the four possible YUV byte orders against that output (cam.yuv_order / yuv_err, diagnostics). */
+static int32_t clamp8(int32_t v)
+{
+	return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+static void yuv_check(const volatile uint8_t *yuv, const volatile uint32_t *out)
+{
+	static const uint8_t pos[4][4] = {                                /* byte offsets of U, Y0, V, Y1 in a 4-byte pair */
+		{ 0, 1, 2, 3 },                                            /* UYVY */
+		{ 1, 0, 3, 2 },                                            /* YUYV */
+		{ 2, 1, 0, 3 },                                            /* VYUY */
+		{ 3, 0, 1, 2 },                                            /* YVYU */
+	};
+	uint32_t err[4] = { 0, 0, 0, 0 }, n = 0u, k, y, x, best = 0u;
+
+	for (y = 8u; y < 248u; y += 6u) {
+		const volatile uint8_t *row = yuv + y * 384u;
+		const volatile uint32_t *orow = out + ((y * 427u + 213u) / 256u) * 320u;
+
+		for (x = 6u; x < 186u; x += 6u) {                           /* x = 6k: lands exactly on output pixel 10k (192 -> 320) */
+			uint32_t o = orow[(x * 320u + 160u) / 192u];
+			int32_t ro = (int32_t)((o >> 16) & 0xFFu), go = (int32_t)((o >> 8) & 0xFFu), bo = (int32_t)(o & 0xFFu);
+
+			for (k = 0; k < 4u; k++) {
+				int32_t u = (int32_t)row[x * 2u + pos[k][0]] - 128, yy = (int32_t)row[x * 2u + pos[k][1]] - 16;
+				int32_t v = (int32_t)row[x * 2u + pos[k][2]] - 128;
+				int32_t r = clamp8((298 * yy + 409 * v + 128) >> 8), g = clamp8((298 * yy - 100 * u - 208 * v + 128) >> 8);
+				int32_t b = clamp8((298 * yy + 516 * u + 128) >> 8);
+
+				err[k] += (uint32_t)((r > ro ? r - ro : ro - r) + (g > go ? g - go : go - g) + (b > bo ? b - bo : bo - b));
+			}
+			n++;
+		}
+	}
+	for (k = 0; k < 4u; k++) {
+		cam.yuv_err[k] = n ? (err[k] * 10u) / (n * 3u) : 0u;
+		if (err[k] < err[best])
+			best = k;
+	}
+	cam.yuv_order = best;
+}
+
 static void learn_service(uint32_t now)
 {
-	uint32_t p = applied_pal, i, y, x, pidx0, lo = 0xFFFFu, hi = 0u, span, filled = 0u;
+	uint32_t p = applied_pal, i, y, x, pidx0, seq0, lo = 0xFFFFu, hi = 0u, span, filled = 0u;
 	static uint32_t sr[64], sg[64], sb[64], sn[64];
 	const volatile uint8_t *f;
 	const volatile uint16_t *plane;
+	const volatile uint32_t *out;
+	uint32_t outa;
 
-	if (cam.boot_state != CB_DONE || cam.paused || p > 14u || (cam.learn_mask & (1u << p)) || cap_state || !cam.pub_valid)
+	if (cam.boot_state != CB_DONE || cam.paused || cam.frozen || p > 14u || (cam.learn_mask & (1u << p)) || !cam.pub_valid)
 		return;
 	if (cam.captured < learn_ready_cap || (int32_t)(now - learn_next_ms) < 0)
 		return;
 	if (pub_idx > 2u)
 		return;
+	seq0 = pub_seq;
 	pidx0 = pub_idx;
-	f = (const volatile uint8_t *)(uintptr_t)raw_addr(pidx0);       /* the published frame: stays intact while it is published (M5) */
+	outa = fb_therm_front_addr();                                   /* the DEFE output of the published frame (flipped together) */
+	f = (const volatile uint8_t *)(uintptr_t)raw_addr(pidx0);
 	plane = (const volatile uint16_t *)(f + 0x1600u);
+	out = (const volatile uint32_t *)(uintptr_t)outa;
+	dcache_inv_range(outa, FB_THERM_SIZE);                          /* written by the DEFE (DMA) */
 	for (i = 0u; i < 192u * 256u; i++) {
 		uint32_t v = plane[i];
 
@@ -915,38 +966,25 @@ static void learn_service(uint32_t now)
 	for (i = 0u; i < 64u; i++)
 		sr[i] = sg[i] = sb[i] = sn[i] = 0u;
 	for (y = 0u; y < 256u; y++) {
-		const volatile uint8_t *row = f + 0x19600u + y * 384u;
+		const volatile uint32_t *orow = out + ((y * 427u + 213u) / 256u) * 320u;
 
-		for (x = 0u; x < 192u; x += 2u) {
-			/* byte order Y V Y U (the DEFE's input format 0x112 shows correct colours with it; YUYV gave magenta<->green) */
-			int32_t yy0 = row[x * 2u], v = (int32_t)row[x * 2u + 1u] - 128, yy1 = row[x * 2u + 2u], u = (int32_t)row[x * 2u + 3u] - 128;
-			uint32_t k;
+		for (x = 0u; x < 192u; x++) {
+			uint32_t t = plane[y * 192u + x], o;
 
-			for (k = 0u; k < 2u; k++) {
-				uint32_t t = plane[y * 192u + x + k];
-				int32_t c = (int32_t)(k ? yy1 : yy0) - 16, r, g, b;
-
-				if (!t)
-					continue;
-				r = (298 * c + 409 * v + 128) >> 8;
-				g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-				b = (298 * c + 516 * u + 128) >> 8;
-				r = r < 0 ? 0 : r > 255 ? 255 : r;
-				g = g < 0 ? 0 : g > 255 ? 255 : g;
-				b = b < 0 ? 0 : b > 255 ? 255 : b;
-				if (t < lo || t > hi)
-					continue;
-				i = ((t - lo) * 63u) / span;
-				if (i > 63u)
-					i = 63u;
-				sr[i] += (uint32_t)r;
-				sg[i] += (uint32_t)g;
-				sb[i] += (uint32_t)b;
-				sn[i]++;
-			}
+			if (!t || t < lo || t > hi)
+				continue;
+			o = orow[(x * 320u + 160u) / 192u];                     /* the pixel's centre on the screen */
+			i = ((t - lo) * 63u) / span;
+			if (i > 63u)
+				i = 63u;
+			sr[i] += (o >> 16) & 0xFFu;
+			sg[i] += (o >> 8) & 0xFFu;
+			sb[i] += o & 0xFFu;
+			sn[i]++;
 		}
 	}
-	if (pub_idx != pidx0) {                                /* a newer frame was published meanwhile (the old buffer may be reused): try again */
+	yuv_check(f + 0x19600u, out);
+	if (pub_seq != seq0 || pub_idx != pidx0 || fb_therm_front_addr() != outa) {   /* published / flipped meanwhile: try again */
 		learn_next_ms = now + 100u;
 		return;
 	}
@@ -1052,7 +1090,8 @@ void cam_init(void)
 	script_fin = 0u;
 	for (i = 0; i < MK_COUNT; i++)
 		cam.marks[i] = 0xFFFFFFFFu;
-	cam.pad3c = cam_layout[3];      /* keeps the layout table in the image (linker gc) for tests/emu_m3.py */
+	cam.pad3c = cam_layout[3] + cam_layout[5];      /* keeps the layout table in the image (linker gc) for tests/emu_m3.py */
+	cam.yuv_order = 0xFFu;
 	cam.gap_ms = 80u;
 	cam.cfg.palette = 9u;
 	cam.cfg.range = 0u;

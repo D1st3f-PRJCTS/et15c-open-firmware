@@ -21,12 +21,21 @@ struct appst {
 };
 extern struct appst AS;
 
+/* how this start was decided (app.c boot_decide; diagnostics screen) */
+enum { BP_NORMAL = 0, BP_CHARGE, BP_OFF };
+enum { BW_BUTTON = 1, BW_KEY, BW_NOREASON, BW_ZERO, BW_CHARGER, BW_POWER_LATE };
+struct boot_info {
+	uint32_t spl, first, pre, post, count, keys, last_key, no_reason, reason, path, why;
+};
+extern struct boot_info AS_boot;
+
 void app_settings_changed(void);          /* g_set was edited: sanitise, push to the module, mark dirty for the SD save */
 int app_save_photo(uint32_t *num);        /* 0 ok; pauses video while the file is written */
 void app_set_torch(uint32_t on);
 void app_save_settings_now(void);
 int app_clock(uint8_t out[6]);            /* current date/time YY MM DD hh mm ss; 0 = clock not valid */
 void app_set_clock(const uint8_t t[6]);   /* user edited the time: AT32 0x24 + local base */
+int app_debug_dump(uint32_t *num);       /* diagnostics: raw frame + learned ramps + DEFE output -> ET15C/DBG_<NNNN>.BIN; 0 ok */
 int app_rec_toggle(void);                 /* screen recording on / off (MARK long); <0 refused: -1 no card, -2 USB, -3 battery, -7 locked, else file */
 void app_rec_end(uint32_t why);           /* stop a running recording (enum rec_stop), with sound and message */
 

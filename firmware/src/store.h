@@ -54,6 +54,7 @@ int store_writable(void);                       /* mounted and not locked by a f
 int store_video_create(void *fil, uint32_t *num);                  /* FIL *: next free number, FA_CREATE_NEW; 0 ok */
 int store_video_open(void *fil, uint32_t num, int tmp, uint32_t mode);   /* FIL *, FA_ mode; tmp = the index journal VID_<NNNN>.TMP */
 void store_video_tmp_remove(uint32_t num);
+int store_debug_save(const uint8_t *const *part, const uint32_t *len, uint32_t nparts, uint32_t *num);   /* ET15C/DBG_<NNNN>.BIN */
 int store_photo_delete_all(void);
 int store_msc_disk(struct msc_disk *d);           /* the FAT partition only (MBR entry 1, start >= LBA 2048) as a USB disk; 0 ok */
 void store_remount(void);                       /* FatFs forgets its caches and mounts again (after the host wrote to the card) */

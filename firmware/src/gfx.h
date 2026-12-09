@@ -23,6 +23,10 @@ void gfx_invalidate(void);                    /* everything is redrawn by the ne
 void gfx_begin(void);
 void gfx_comp(uint16_t id, int x, int y, int w, int h, uint32_t sig, gfx_draw_fn fn, const void *arg);
 void gfx_flush(void);
+#define GFX_MAXC 56
+/* the rectangles of the components on the screen (as of the last flush): every UI pixel outside them is transparent;
+ * -1 = more than max */
+int gfx_rects(struct rect *out, int max);
 
 static inline uint32_t gfx_h(uint32_t h, uint32_t v)       /* signature helper */
 {

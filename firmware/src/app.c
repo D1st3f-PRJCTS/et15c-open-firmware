@@ -29,6 +29,7 @@
 #include "msc.h"
 #include "sd.h"
 #include "rec.h"
+#include "vplay.h"
 #include "app.h"
 
 #define BUILD_ID "ET15C-OS"
@@ -60,6 +61,56 @@ static int spl_handover(void)
 	return r[0] == 0x31424453u && r[0x120u / 4u] == 0x314C5053u && r[0x124u / 4u] == 11u && r[0x128u / 4u] == 0u;
 }
 
+/* how this start was asked for (device report 2026-12-09: Power pressed with a cable attached gave a black screen):
+ * a person pressing a button = a normal start, also when the AT32 reported the charger wake (0x0108) first; only a charger
+ * wake without any key frame = the charge screen; reason 0 = off like the stock bootloader. The stock bootloader acts on the
+ * LAST 0x23 frame it got, the SPL keeps the first, the one at the launch and the one after it, and counts every key frame. */
+struct boot_info AS_boot;
+
+/* 600 MHz like the stock application (PLL_CPU 0x90001800; AHB = CPU / 2 = 300 MHz, APB = 150 MHz with boot0's AHB_APB 0x00012110).
+ * Before the UARTs, SPI1 and TWI are set up: their dividers follow clk_ahb_hz() / clk_apb_hz(); the SD clock (PLL_PERIPH), the timers
+ * (24 MHz oscillator), PWM and audio do not depend on it. A PLL that does not lock: back to boot0's 408 MHz. */
+static void cpu_select(void)
+{
+	if (clk_set_cpu_mhz(600u) != 0)
+		clk_ensure_boot0_safe();
+}
+
+static void boot_decide(const volatile uint32_t *r)
+{
+	struct boot_info *b = &AS_boot;
+	uint32_t last;
+
+	if (r) {
+		b->spl = 1u;
+		b->first = r[0xB0u / 4u];
+		b->pre = r[0xB4u / 4u];
+		b->post = r[0xB8u / 4u];
+		b->count = r[0xBCu / 4u];
+		b->keys = r[0xECu / 4u];
+		b->last_key = r[0xF0u / 4u];
+		b->no_reason = (r[0x0Cu / 4u] & (1u << 19)) && !b->count;
+	}
+	last = b->post ? b->post : (b->pre ? b->pre : b->first);
+	b->reason = last;
+	if (b->keys) {
+		b->path = BP_NORMAL;
+		b->why = BW_KEY;                                   /* any key frame during the hand-over: a person started it */
+	} else if (b->first == 0x1998u || b->pre == 0x1998u || b->post == 0x1998u) {
+		b->path = BP_NORMAL;
+		b->why = BW_BUTTON;
+	} else if (b->no_reason || (!b->count && !b->spl)) {
+		b->path = BP_NORMAL;
+		b->why = BW_NOREASON;                              /* no 0x23 at all: start (a dark charge screen is the worse error) */
+	} else if (!last) {
+		b->path = BP_OFF;
+		b->why = BW_ZERO;                                  /* reason 0 only: the AT32 has no reason to keep us on (stock: 0x21 00) */
+	} else {
+		b->path = BP_CHARGE;
+		b->why = BW_CHARGER;                               /* 0x0108 / another wake, no key: charger or cable plugged in */
+	}
+}
+
 static void at32_boot(void)
 {
 	const struct at32_state *a;
@@ -68,9 +119,9 @@ static void at32_boot(void)
 	at32_m3_begin();
 	if (spl_handover()) {
 		uint32_t flags = r[0x0Cu / 4u];
-		uint32_t reason = r[0xB0u / 4u] ? r[0xB0u / 4u] : r[0xB4u / 4u];
 
-		at32_m3_import(r[0xD4u / 4u], (flags & (1u << 9)) ? 1 : 0, reason, !(flags & (1u << 19)), r[0xD8u / 4u]);
+		boot_decide(r);
+		at32_m3_import(r[0xD4u / 4u], (flags & (1u << 9)) ? 1 : 0, AS_boot.reason, !AS_boot.no_reason && AS_boot.count, r[0xD8u / 4u]);
 		AS.spl_hs_us = r[0x158u / 4u];
 		AS.spl_jump_us = r[0x15Cu / 4u];
 		AS.spl_ok = 1u;
@@ -87,6 +138,15 @@ static void at32_boot(void)
 		(void)at32_m3_query(0x26u, chal, 16u, 100u, 1u, 0);
 		(void)at32_m3_wait_boot_reason(500u, 0);
 		at32_m3_launch(0);
+		{
+			const struct at32_state *bs = at32_get_state();
+
+			AS_boot.count = bs->n23;
+			AS_boot.first = AS_boot.pre = bs->boot_reason_valid ? bs->boot_reason : 0u;
+			AS_boot.keys = bs->key_events + bs->pwr_log_n;
+			AS_boot.no_reason = !bs->boot_reason_valid;
+			boot_decide(0);
+		}
 	}
 	a = at32_get_state();
 	(void)a;
@@ -243,6 +303,49 @@ int app_save_photo(uint32_t *num)
 	}
 	in.plane = (const uint8_t *)(uintptr_t)(p.raw_addr + 0x1600u);
 	r = store_photo_save(&in, num);
+	cam_video_pause(0);
+	return r;
+}
+
+/* Diagnostics -> MENU: the published frame as the module sent it (0x31600 B: header, temperature plane, YUV422 picture), the learned
+ * palette ramps and the DEFE's output of that frame (what the screen shows) -> ET15C/DBG_<NNNN>.BIN, for tools/dbgframe.py:
+ *   0   "ET15DBG1", u32 version 1, palette, learn mask, YUV order found (0..3, 0xFF), its errors x10 [4], DEFE input format,
+ *       sizes of the three parts (64-byte header)
+ *   64  raw frame (0x31600)   then  learned ramps 15 x 64 RGB565   then  DEFE output 320 x 427 ARGB8888 */
+int app_debug_dump(uint32_t *num)
+{
+	struct cam_pub p;
+	uint32_t hdr[16], k, len[4];
+	const uint8_t *part[4];
+	int r;
+
+	if (!store_present() || AS.usb_active || store_locked() || rec_status()->on)
+		return -1;
+	cam_video_pause(1);                                  /* the published frame and its displayed picture stay as they are */
+	if (!cam_get_pub(&p)) {
+		cam_video_pause(0);
+		return -2;
+	}
+	dcache_inv_range(fb_therm_front_addr(), FB_THERM_SIZE);
+	for (k = 0; k < 16u; k++)
+		hdr[k] = 0u;
+	hdr[0] = 0x35315445u;                                /* "ET15" */
+	hdr[1] = 0x31474244u;                                /* "DBG1" */
+	hdr[2] = 1u;
+	hdr[3] = g_set.palette;
+	hdr[4] = cam.learn_mask;
+	hdr[5] = cam.yuv_order;
+	for (k = 0; k < 4u; k++)
+		hdr[6u + k] = cam.yuv_err[k];
+	hdr[10] = 0x112u;                                    /* the DEFE input format the picture was converted with (defe.c) */
+	hdr[11] = 0x31600u;
+	hdr[12] = sizeof(cam.learned);
+	hdr[13] = FB_THERM_SIZE;
+	part[0] = (const uint8_t *)hdr; len[0] = 64u;
+	part[1] = (const uint8_t *)(uintptr_t)p.raw_addr; len[1] = 0x31600u;
+	part[2] = (const uint8_t *)cam.learned; len[2] = sizeof(cam.learned);
+	part[3] = (const uint8_t *)(uintptr_t)fb_therm_front_addr(); len[3] = FB_THERM_SIZE;
+	r = store_debug_save(part, len, 4u, num);
 	cam_video_pause(0);
 	return r;
 }
@@ -411,6 +514,7 @@ static void usb_service(void)
 			AS.usb_start_req = 0u;
 			AS.usb_offer = 0u;
 			app_rec_end(RS_USB);                                /* the card goes to the PC: the recording is finalised first */
+			vplay_close();                                      /* ... and a video being played is closed */
 			A.usb_state = USB_ACTIVE;
 			cam_video_pause(1);
 			AS.usb_active = 1u;
@@ -598,6 +702,7 @@ void m1_main(void)
 	fault_collect();                                    /* a crash of the previous run (DRAM block) -> debug screen */
 	fault_run_mark(0);                                  /* the loader has read the running marker; this session sets it again when its main loop starts */
 	clk_ensure_boot0_safe();
+	cpu_select();
 	mmu_init_enable();
 	timer_init();
 	irq_init();
@@ -616,26 +721,45 @@ void m1_main(void)
 	fb_init();
 	ui_init();
 	at32_boot();
-	{                                                       /* M2: boot reason like the stock bootloader: button 0x1998 = start, 0 = off, anything else (charger / USB) = charge-only */
-		const struct at32_state *bs = at32_get_state();
-
-		if (bs->boot_reason_valid && bs->boot_reason == 0u)
-			at32_power_off();
-		if (bs->boot_reason_valid && bs->boot_reason != 0x1998u)
-			A.charge_mode = 1u;
-	}
+	if (AS_boot.path == BP_OFF)
+		at32_power_off();
+	A.charge_mode = AS_boot.path == BP_CHARGE;
 	lcd_set_idle_hook(bg_idle);
 	lcd_init(fb_therm_front_addr(), fb_ui_front_addr());
-	if (A.charge_mode) {
-		uint32_t t_start = now_ms(), t_draw = 0u, nocable = 0u;
+	if (A.charge_mode) {                                    /* a Power press may still be on its way (frames after the SPL): listen a moment longer */
 		const struct at32_state *cs = at32_get_state();
+		uint32_t t0 = now_ms();
 
-		lcd_set_brightness(70u);
-		for (;;) {                                          /* no camera, no card: the charge screen until Power is held for 2 s */
-			uint32_t t = now_ms();
+		while (now_ms() - t0 < 300u) {
+			wdt_feed();
+			at32_poll();
+			if (cs->key_events || cs->pwr_log_n) {
+				A.charge_mode = 0u;
+				AS_boot.path = BP_NORMAL;
+				AS_boot.why = BW_POWER_LATE;
+				break;
+			}
+		}
+	}
+	if (A.charge_mode) {
+		/* the charge screen: always visible - full backlight (the proven GPIO path) for 5 s, then dimmed, dark after 60 s;
+		 * any key lights it again; Power held 2 s starts the camera; the cable gone for 3 s switches off */
+		uint32_t t_lit = now_ms(), t_draw = 0u, nocable = 0u, keys = 0u, phase = 0u, lvl = 100u;
+		const struct at32_state *cs = at32_get_state();
+		uint16_t code;
+
+		lcd_set_brightness(100u);
+		for (;;) {
+			uint32_t t = now_ms(), want;
 
 			wdt_feed();
 			at32_poll();
+			while (at32_pop_key(&code))
+				;
+			if (cs->key_events != keys || at32_take_power_short()) {
+				keys = cs->key_events;
+				t_lit = t;                                  /* any key: the screen comes back */
+			}
 			if (t - A.last_batt_ms >= 3000u || !A.last_batt_ms) {
 				at32_poll_battery();
 				A.last_batt_ms = t ? t : 1u;
@@ -654,12 +778,19 @@ void m1_main(void)
 			} else {
 				nocable = 0u;
 			}
-			if (t - t_draw >= 1000u) {
-				t_draw = t;
-				ui_charge_screen(cs->batt_level, cs->batt_charging);
+			want = (t - t_lit) < 5000u ? 100u : ((t - t_lit) < 60000u ? 40u : 0u);
+			if (want != lvl) {
+				lvl = want;
+				if (want)
+					lcd_set_brightness(want);
+				else
+					lcd_set_backlight(0u);
 			}
-			if (t - t_start >= 60000u)
-				lcd_set_brightness(0u);                     /* the screen goes dark after a minute; the long press still starts the camera */
+			if (t - t_draw >= 500u) {
+				t_draw = t;
+				phase++;
+				ui_charge_screen(cs->batt_valid ? cs->batt_level : 0u, cs->batt_charging, phase);
+			}
 		}
 		A.charge_mode = 0u;
 		lcd_set_brightness(g_set.brightness);
@@ -748,10 +879,13 @@ void m1_main(void)
 				A.video_paused_by_ui = want;
 				if (want)
 					app_rec_end(RS_GALLERY);                /* the gallery reads the card and stops the picture */
+				else
+					vplay_close();                          /* left the viewer some other way: the camera's buffer back */
 				cam_video_pause((int)want);
 			}
 		}
 		rec_service(now_ms());
+		vplay_service(now_ms());
 		if (!AS.sleeping) {
 			uint32_t t0 = timer_us();
 

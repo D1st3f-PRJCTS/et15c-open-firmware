@@ -17,6 +17,21 @@ void dcache_clean_all(void)
 	);
 }
 
+/* write back every dirty line, then the whole D-cache is invalid (ARM926 "test, clean and invalidate"): cheaper than a range
+ * invalidate of a big DMA buffer (512 lines instead of one operation per 32 bytes) */
+void dcache_flush_all(void)
+{
+	__asm__ volatile(
+		"1: mrc p15, 0, r15, c7, c14, 3\n"
+		"   bne 1b\n"
+		"   mov r0, #0\n"
+		"   mcr p15, 0, r0, c7, c10, 4\n"
+		:
+		:
+		: "r0", "cc", "memory"
+	);
+}
+
 void dcache_clean_range(uint32_t addr, uint32_t len)
 {
 	uint32_t end = addr + len;

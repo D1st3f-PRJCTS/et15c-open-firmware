@@ -35,9 +35,11 @@ $PY "$FW_DIR/tests/emu_keys.py"
 echo "=== 3b3c. SD fast modes: 4-bit, 50 MHz high speed (CMD6), IDMAC DMA, verified, fallback to 1-bit PIO ==="
 $PY "$FW_DIR/tests/emu_sd4.py"
 
-echo "=== 3b3d. screen recording: MJPEG AVI structure (+ ffprobe / ffmpeg when installed), power loss + repair, stops, split, card full, fps estimate ==="
+echo "=== 3b3d. screen recording: MJPEG AVI structure (+ ffprobe / ffmpeg when installed), power loss + repair, stops, split, card full, fps estimate; the player's decoder vs ffmpeg; playback ==="
 cc -O2 -Wall -Wextra -Wno-unused-parameter -I"$FW_DIR/src" "$FW_DIR/tests/mjpeg_host_test.c" -o "$FW_DIR/out/mjpeg_host_test" -lm
 "$FW_DIR/out/mjpeg_host_test" 75 2 "$FW_DIR/out"
+cc -O2 -Wall -Wextra -Wno-unused-parameter -I"$FW_DIR/src" "$FW_DIR/tests/mjdec_host_test.c" -o "$FW_DIR/out/mjdec_host_test"
+$PY "$FW_DIR/tests/mjdec_check.py" "$FW_DIR/out/mjdec_host_test" "$FW_DIR/out"/mjpeg_test_0.jpg "$FW_DIR/out"/mjpeg_test_1.jpg
 $PY "$FW_DIR/tests/emu_rec.py"
 
 echo "=== 3b4. palette capture chain (synthetic frames -> palextract) ==="

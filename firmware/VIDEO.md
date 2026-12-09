@@ -1,7 +1,8 @@
 # Screen recording (video)
 
-`src/rec.c` (recorder, AVI writer, repair), `src/mjpeg.c` (encoder), `src/sd.c` (4-bit / 50 MHz / DMA), tests `tests/emu_rec.py`,
-`tests/emu_sd4.py`, `tests/mjpeg_host_test.c`, `tests/avi_check.py`.
+`src/rec.c` (recorder, AVI writer, repair), `src/mjpeg.c` (encoder), `src/sd.c` (4-bit / 50 MHz / DMA), `src/vplay.c` +
+`src/mjdec.c` (player, decoder), tests `tests/emu_rec.py`, `tests/emu_sd4.py`, `tests/mjpeg_host_test.c`, `tests/mjdec_host_test.c` +
+`tests/mjdec_check.py`, `tests/avi_check.py`.
 
 ## Using it
 
@@ -13,8 +14,13 @@
   nearly full (8 MiB left), a write error, a USB disk session, power-off (hold / auto-off / low battery), screen off (Power short),
   opening the gallery. Recording counts as activity: no auto-sleep / auto-off while it runs.
 * Files: `0:/DCIM/ET15C/VID_<NNNN>.avi`, the number shared with the photos (`IR_<NNNN>.jpg`, `ir<N>.bmp`). Gallery: videos have
-  the first frame as thumbnail with a play badge and the duration; the viewer shows the first frame, the duration and the frame
-  rate; MENU held deletes (asks). There is no playback on the camera.
+  the first frame as thumbnail with a play badge and the duration; MENU held deletes (asks).
+* **Playback** (`src/vplay.c`, `src/mjdec.c`): opening a video in the gallery shows its first frame, paused. MENU plays / pauses
+  (at the end: again from the start), MARK / HOLD seek -5 s / +5 s (held: repeated), the side buttons step one frame back / forward
+  (pausing), SAVE goes back to the grid. A bar at the bottom shows `m:ss / m:ss` and the position; the file's top pill and the play
+  badge show while paused and for 3 s after a key. Frames are decoded straight onto the thermal layer at the recorded rate (from
+  idx1, or from the chunks of a file without index), a few MCU rows per main-loop pass so keys are never held up; when decoding is
+  slower than the recording, frames are skipped to stay on time.
 * The points (MENU held on live) are now cleared from Settings: the row `Стерти точки (N)` is on top while there are points.
 
 ## What is recorded
@@ -23,11 +29,21 @@ What the screen shows, rows 0..427 (320 x 428): the thermal picture with every o
 spots with their values, the colour scale, the centre readout card, toasts and plates). The soft-key bar is left out: it only
 explains the buttons and would sit in every frame. No radiometric data.
 
-Each frame is composed in one pass right after a new thermal frame (`compose()`: UI layer alpha-blended over the thermal layer,
-straight into Y / Cb / Cr 4:2:0 planes), so a frame never mixes two thermal pictures. The JPEG encoder then works on the planes
-two MCU rows (32 picture rows) at a time with ~3 ms of CPU per main-loop pass; the live picture is shown by the VBlank interrupt
-and never waits for it, the UI keeps drawing between the slices. A capture slot that finds the encoder busy is dropped (counted),
-never a live frame.
+Each frame is composed in one pass right after a new thermal frame (`compose()`), so a frame never mixes two thermal pictures:
+the DEFE's output (the thermal layer exactly as the screen shows it) is converted straight into Y / Cb / Cr 4:2:0 planes, two rows
+and two columns at a time. The UI layer is only read and alpha-blended in the 16 x 16 blocks (MCUs) that a UI component touches:
+the renderer keeps the rectangle of every component on the screen (`gfx_rects()`), and every UI pixel outside them is transparent,
+so most of the picture never touches the UI buffer. The JPEG encoder then works on the planes two MCU rows (32 picture rows) at a
+time with ~3 ms of CPU per main-loop pass; the live picture is shown by the VBlank interrupt and never waits for it, the UI keeps
+drawing between the slices. A capture slot that finds the encoder busy is dropped (counted), never a live frame.
+
+Why not encode straight from the module's YUV422 (192 x 256 at +0x19600 of the raw frame)? The picture on the screen is that YUV
+scaled by the DEFE's 4-tap / 32-phase polyphase filter to 320 x 427. Doing that filter in software costs more than converting the
+DEFE's result: a vertical 4-tap pass over the 192-wide rows for every output row plus a horizontal 4-tap pass per output pixel and
+the range expansion come to ~23 instructions per pixel even with two rows per register, against ~19 for the conversion of the
+already scaled ARGB picture (`run_th`), and the hardware's exact rounding / edge handling is not documented, so the recording would
+only look *nearly* like the screen. Its one advantage is memory traffic (96 KiB read instead of 534 KiB per frame, ~2 ms at the
+DRAM's speed).
 
 ## File format
 
@@ -85,33 +101,45 @@ CRC error (fallback + retry, the photo intact); every existing card test runs on
 
 ## Performance (measured instruction counts, ESTIMATED times)
 
-Counted in the emulator (`emu_rec.py perf`, a function and everything it calls), per recorded frame of the live screen:
+Counted in the emulator (`emu_rec.py perf`, a function and everything it calls; `FLAT=1` adds a per-function profile), per recorded
+frame of the live screen (the same emulated scene, ~15 KB per frame at quality 75):
 
-| Stage | Instructions |
-|---|---|
-| compose + colour conversion (320 x 432, 4:2:0) | 4.8 M |
-| JPEG encode (3240 blocks) | 8.4 M |
-| card writes (FatFs + driver, per frame share) | 0.36 M |
-| UI drawing while recording | ~1.1 M per second |
-
-Frames are ~15 KB (quality 75) on the emulated scene; real thermal noise may make them bigger (20-30 KB).
-
-**Estimates** (the emulator has no cycle model: CPI 1.5 .. 2.2 assumed for this ARM926 code, DRAM stalls included in the upper
-value):
-
-| CPU | CPI | CPU time per frame | expected rate |
+| Stage | before (33da823) | now | what changed |
 |---|---|---|---|
-| 408 MHz (current) | 1.5 | 50 ms | ~15 fps |
-| 408 MHz | 2.2 | 73 ms | ~10 fps |
-| 600 MHz | 1.5 | 34 ms | ~22 fps |
-| 600 MHz | 2.2 | 50 ms | ~15 fps |
+| compose + colour conversion | 4.87 M | 3.43 M | UI read / blend only in the MCUs a component touches (`run_ui` 2.15 M, ~45 % of the MCUs on the live screen: pill, readout card, scale, spots), the rest `run_th` 1.27 M; a fused 2 x 2 kernel (Y with one multiply for R and B, chroma from B - Y / R - Y); one D-cache flush instead of a 534 KiB range invalidate |
+| JPEG encode (3240 blocks) | 8.40 M | 5.59 M | the quantiser compares each coefficient with the smallest value that gives a non-zero level before it multiplies (unrolled, constant zig-zag positions); the Huffman coder jumps between the non-zero coefficients with CLZ on a 63-bit mask; code and value bits in one shift; output space checked once per block. Bit-exact with the old encoder (host test: quality 1..100, smooth / noise / edges) |
+| card writes (FatFs + driver) | 0.35 M | 0.35 M | |
+| total per frame | 13.6 M | 9.4 M | -31 % |
+
+The forward DCT is unchanged (~3.45 M; the compiler's shift-add constants are already as short as the multiply form).
+
+**Estimates.** The device recorded 12.9 fps at 408 MHz with the old code (VID_0010: 119 frames / 9.20 s); the recorder takes a slot
+every 1.2 x its CPU time, so that rate means ~1.94 cycles per counted instruction on the real scene (thermal noise makes the real
+frames ~20 KB, the extra Huffman work is inside that figure). With the same factor:
+
+| CPU | instructions per frame | expected rate |
+|---|---|---|
+| 408 MHz, old code | 13.6 M | 12.9 fps (measured) |
+| 408 MHz, now | 9.4 M | ~18.7 fps |
+| 600 MHz, now | 9.4 M | ~27 fps -> 25 fps (the module's rate, the cap) |
+
+At 600 MHz the DRAM stalls do not shrink with the CPU clock, so the real figure lies between ~21 fps (all extra time stall-bound)
+and the 25 fps cap.
 
 Card bandwidth: 10-25 fps x 15-30 KB = 0.15-0.75 MB/s; the 4-bit 50 MHz DMA path moves ~20 MB/s, so writing costs ~1-5 % of the
 time (plus card programming waits); 1-bit 12 MHz PIO would still carry it but costs ~20-60 % of the CPU in the FIFO loop.
 
-**CPU clock.** The CPU stays at 408 MHz: 600 MHz (stock) would give ~1.5 x the frame rate but needs a stability test on the device
-(temperature, battery voltage, hours of running), which the emulator cannot give. Switching is one PLL value in `src/clk.c` once
-that test is done.
+**CPU clock.** 600 MHz exactly like the stock application (PLL_CPU 0x90001800; AHB = CPU / 2 = 300 MHz, APB = 150 MHz with boot0's
+AHB_APB 0x00012110), set before the UARTs, SPI1 and TWI derive their dividers (SPI1 to the module 50 MHz as stock). SD (PLL_PERIPH),
+timers (24 MHz), PWM and audio do not depend on it.
+
+## Video player (src/vplay.c, src/mjdec.c)
+
+The decoder is a baseline JPEG decoder for what the recorder writes (8-bit, 3 components, 4:2:0 / 4:2:2 / 4:4:4, tables from the
+stream, no restart markers): Huffman with a 9-bit lookahead table, the AAN integer IDCT (libjpeg jidctfst) with the scaling folded
+into the dequantisation, JFIF YCbCr -> RGB by tables, straight into an ARGB frame buffer of the thermal layer (two of them, flipped
+at VBlank). Against ffmpeg: 42-50 dB PSNR (the IDCTs differ in rounding). Decoding: 11.3 M instructions per
+frame (`emu_rec.py play`), ~13 M with the card read: ~16 fps at 408 MHz, ~23 fps at 600 MHz; faster recordings skip frames.
 
 ## Hardware JPEG encoder: not used
 
@@ -126,8 +154,8 @@ documentation of that encoder, and no code that uses it on this chip:
 * the only F1C100s bare-metal question about it found ([whycan.com t_10632](https://whycan.com/p_95864.html), 2024) has no answer.
 
 Bringing it up would mean reverse-engineering the VE blind, with nothing to test it against here. The software encoder above reaches
-the estimated 10-15 fps at 408 MHz; the VE stays a possible later project (it would also need the frames as YUV in DRAM, which
-compose() already produces).
+the module's 25 fps at 600 MHz by the estimate; the VE stays a possible later project (it would also need the frames as YUV in DRAM,
+which compose() already produces).
 
 ## To check on the device
 
@@ -139,3 +167,6 @@ compose() already produces).
    after switching the camera on: toast "Відео відновлено", the file plays with an index.
 4. Record until the card is nearly full (or a small card): stops with "картка повна", file valid.
 5. A long recording (> 10 min) for heat and for the card's write pauses (the UI may hitch when a card stalls a write for long).
+6. A recording at 600 MHz: `ffprobe` should show ~20-25 fps.
+7. Gallery -> a video: MENU plays at the recorded speed (compare with a stopwatch), MARK / HOLD jump 5 s, the side buttons step
+   frames while paused, SAVE goes back; the live picture is normal afterwards.

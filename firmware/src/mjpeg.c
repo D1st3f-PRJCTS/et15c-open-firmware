@@ -1,8 +1,12 @@
 /* Fast baseline JPEG encoder for the screen recording: see mjpeg.h.
  *
  * Per 8x8 block: AAN forward DCT (5 multiplies per 8-point pass, libjpeg jfdctfst constants with 8 fraction bits), quantisation by a
- * 16-bit reciprocal that already contains the AAN output scaling (libjpeg jcdctmgr divisors for JDCT_IFAST), coefficients taken in
- * zig-zag order, the end-of-block found first so trailing zeros cost nothing, Huffman with CLZ for the magnitude categories. */
+ * 16-bit reciprocal that already contains the AAN output scaling (libjpeg jcdctmgr divisors for JDCT_IFAST). The quantiser walks the
+ * coefficients in natural order and first compares each with the smallest magnitude that rounds to a non-zero level (one add and an
+ * unsigned compare), so the multiply is only spent on the few coefficients that survive; those are stored in zig-zag order and marked
+ * in a 63-bit occupancy mask. The Huffman coder then jumps from one non-zero coefficient to the next with CLZ on that mask (the run
+ * lengths fall out of the bit distances), so the cost of a block follows its non-zero count, not its last position. Code and value
+ * bits go out in one shift-or (code tables hold length << 16 | code), the output space is checked once per block. */
 #include "mjpeg.h"
 
 static const uint8_t zz[64] = {                                     /* zig-zag position -> natural index */
@@ -47,32 +51,34 @@ static const uint8_t acc_val[162] = {
 	0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
 };
 
+static const uint8_t izz[64] = {                                    /* natural index -> zig-zag position */
+	0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+	10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+};
+
 static struct {
 	uint32_t quality;
 	uint8_t dqt[2][64];                   /* zig-zag order, as written */
-	uint16_t rcp[2][64];                  /* zig-zag order: 2^16 / divisor */
-	uint16_t dc_code[2][12];
-	uint8_t dc_len[2][12];
-	uint16_t ac_code[2][256];
-	uint8_t ac_len[2][256];
+	uint16_t qb[2][64];                   /* natural order: thr - 1, thr = the smallest |x| with a non-zero level */
+	uint16_t rcp[2][64];                  /* natural order: 2^16 / divisor */
+	uint32_t dc[2][12];                   /* length << 16 | code */
+	uint32_t ac[2][256];
 } T;
 
-static void huff(const uint8_t *bits, const uint8_t *val, uint16_t *code, uint8_t *len)
+static void huff(const uint8_t *bits, const uint8_t *val, uint32_t *tab)
 {
 	uint32_t c = 0, i, k, n = 0;
 
 	for (i = 1; i <= 16u; i++) {
-		for (k = 0; k < bits[i - 1u]; k++, n++) {
-			code[val[n]] = (uint16_t)c++;
-			len[val[n]] = (uint8_t)i;
-		}
+		for (k = 0; k < bits[i - 1u]; k++, n++)
+			tab[val[n]] = i << 16 | c++;
 		c <<= 1;
 	}
 }
 
 void mj_setup(struct mj *m, uint32_t quality)
 {
-	uint32_t t, k, scale;
+	uint32_t t, k, scale, rcp, thr;
 
 	if (quality < 1u)
 		quality = 1u;
@@ -94,12 +100,15 @@ void mj_setup(struct mj *m, uint32_t quality)
 			div = (q * aan[nat] + (1u << 10)) >> 11;                 /* jcdctmgr: DESCALE(q * aanscale, CONST_BITS - 3) */
 			if (div < 1u)
 				div = 1u;
-			T.rcp[t][k] = (uint16_t)((65536u + div / 2u) / div > 65535u ? 65535u : (65536u + div / 2u) / div);
+			rcp = (65536u + div / 2u) / div > 65535u ? 65535u : (65536u + div / 2u) / div;
+			thr = (32768u + rcp - 1u) / rcp;                         /* (|x| * rcp + 32768) >> 16 >= 1  <=>  |x| >= thr */
+			T.qb[t][nat] = (uint16_t)(thr - 1u);
+			T.rcp[t][nat] = (uint16_t)rcp;
 		}
-	huff(dcl_bits, dc_val, T.dc_code[0], T.dc_len[0]);
-	huff(dcc_bits, dc_val, T.dc_code[1], T.dc_len[1]);
-	huff(acl_bits, acl_val, T.ac_code[0], T.ac_len[0]);
-	huff(acc_bits, acc_val, T.ac_code[1], T.ac_len[1]);
+	huff(dcl_bits, dc_val, T.dc[0]);
+	huff(dcc_bits, dc_val, T.dc[1]);
+	huff(acl_bits, acl_val, T.ac[0]);
+	huff(acc_bits, acc_val, T.ac[1]);
 	T.quality = quality;
 }
 
@@ -209,7 +218,6 @@ __attribute__((optimize("O3"))) static void fdct(const uint8_t *src, uint32_t st
 	int32_t t0, t1, t2, t3, t4, t5, t6, t7, t10, t11, t12, t13, z1, z2, z3, z4, z5, z11, z13;
 	int32_t *p;
 	uint32_t i;
-
 	for (i = 0, p = d; i < 8u; i++, p += 8, src += stride) {
 		int32_t s0 = src[0], s1 = src[1], s2 = src[2], s3 = src[3], s4 = src[4], s5 = src[5], s6 = src[6], s7 = src[7];
 
@@ -249,51 +257,106 @@ __attribute__((optimize("O3"))) static void fdct(const uint8_t *src, uint32_t st
 	d[0] -= 8192;
 }
 
+/* bits out: v < 2^n, at most 24 new bits (7 pending + 24 < 32); every completed byte is written, 0xFF stuffed */
+#define PUT(v, n) do {                                                                \
+		acc = (acc << (n)) | (v);                                             \
+		nb += (n);                                                            \
+		while (nb >= 8u) {                                                    \
+			uint32_t b_;                                                  \
+			nb -= 8u;                                                     \
+			b_ = (acc >> nb) & 0xFFu;                                     \
+			*o++ = (uint8_t)b_;                                           \
+			if (b_ == 0xFFu)                                              \
+				*o++ = 0u;                                            \
+		}                                                                     \
+	} while (0)
+
+#define BLOCK_MAX 400u                        /* bytes one block can produce at most (63 x 26 bits + DC, all stuffed) */
+
 /* one 8x8 block of a plane (samples 0..255) -> entropy-coded; t = table set (0 luma, 1 chroma); returns the new DC predictor */
 __attribute__((optimize("O3"))) static int32_t block(struct mj *m, const uint8_t *src, uint32_t stride, uint32_t t, int32_t pred)
 {
 	int32_t d[64], q[64];
-	uint32_t k, last = 0u, run;
-	const uint16_t *rcp = T.rcp[t];
-	const uint16_t *acode = T.ac_code[t];
-	const uint8_t *alen = T.ac_len[t];
-	int32_t v, diff;
-	uint32_t a, s;
+	const uint16_t *qb = T.qb[t], *rc = T.rcp[t];
+	const uint32_t *ac = T.ac[t];
+	uint32_t hi = 0u, lo = 0u, acc, nb, a, s, c;
+	int32_t diff, x;
+	uint8_t *o;
 
 	fdct(src, stride, d);
-	for (k = 0; k < 64u; k++) {                                       /* round(|v| / divisor) with the sign put back, branch-free */
-		int32_t x = d[zz[k]], sg = x >> 31;
-
-		a = (((uint32_t)((x ^ sg) - sg)) * rcp[k] + 32768u) >> 16;
-		q[k] = ((int32_t)a ^ sg) - sg;
-		if (a)
-			last = k;
+	x = d[0];                                                          /* DC: always quantised */
+	a = (uint32_t)(x < 0 ? -x : x);
+	a = (a * rc[0] + 32768u) >> 16;
+	q[0] = x < 0 ? -(int32_t)a : (int32_t)a;
+	/* AC, unrolled: k and its zig-zag position are constants, |x| <= thr - 1 = b <=> x + b <= 2b (unsigned) costs an add and a compare */
+#define QZ(k) do {                                                                              \
+		int32_t x_ = d[k];                                                              \
+		uint32_t b_ = qb[k];                                                            \
+		if (__builtin_expect((uint32_t)(x_ + (int32_t)b_) > 2u * b_, 0)) {              \
+			uint32_t a_ = ((uint32_t)(x_ < 0 ? -x_ : x_) * rc[k] + 32768u) >> 16;   \
+			q[izz[k]] = x_ < 0 ? -(int32_t)a_ : (int32_t)a_;                         \
+			if (izz[k] < 32u)                                                       \
+				hi |= 0x80000000u >> izz[k];       /* bit 31 - z: zig-zag 1..31 */  \
+			else                                                                    \
+				lo |= 0x80000000u >> (izz[k] - 32u); /* bit 63 - z: 32..63 */       \
+		}                                                                               \
+	} while (0)
+#define QZ8(k) QZ(k); QZ(k + 1); QZ(k + 2); QZ(k + 3); QZ(k + 4); QZ(k + 5); QZ(k + 6); QZ(k + 7)
+	QZ(1); QZ(2); QZ(3); QZ(4); QZ(5); QZ(6); QZ(7);
+	QZ8(8); QZ8(16); QZ8(24); QZ8(32); QZ8(40); QZ8(48); QZ8(56);
+#undef QZ8
+#undef QZ
+	if (m->n + BLOCK_MAX > m->cap) {
+		m->err = 1;
+		return q[0];
 	}
+	acc = m->acc;
+	nb = m->nb;
+	o = m->buf + m->n;
 	diff = q[0] - pred;
 	a = (uint32_t)(diff < 0 ? -diff : diff);
-	s = cat(a);
-	bits(m, T.dc_code[t][s], T.dc_len[t][s]);
-	if (s)
-		bits(m, (uint32_t)(diff < 0 ? diff - 1 : diff), s);
-	run = 0u;
-	for (k = 1; k <= last; k++) {
-		v = q[k];
-		if (!v) {
-			run++;
-			continue;
+	s = a ? 32u - (uint32_t)__builtin_clz(a) : 0u;
+	c = T.dc[t][s];
+	PUT(((c & 0xFFFFu) << s) | ((uint32_t)(diff < 0 ? diff - 1 : diff) & ((1u << s) - 1u)), (c >> 16) + s);
+	{
+		uint32_t prev = 0u, z, run;
+
+		for (;;) {
+			if (hi) {
+				z = (uint32_t)__builtin_clz(hi);
+				hi &= ~(0x80000000u >> z);
+			} else if (lo) {
+				z = 32u + (uint32_t)__builtin_clz(lo);
+				lo &= ~(0x80000000u >> (z - 32u));
+			} else {
+				break;
+			}
+			run = z - prev - 1u;
+			prev = z;
+			while (run > 15u) {
+				c = ac[0xF0];
+				PUT(c & 0xFFFFu, c >> 16);
+				run -= 16u;
+			}
+			x = q[z];
+			a = (uint32_t)(x < 0 ? -x : x);
+			s = 32u - (uint32_t)__builtin_clz(a);
+			c = ac[(run << 4) | s];
+			if ((c >> 16) + s <= 24u) {
+				PUT(((c & 0xFFFFu) << s) | ((uint32_t)(x < 0 ? x - 1 : x) & ((1u << s) - 1u)), (c >> 16) + s);
+			} else {
+				PUT(c & 0xFFFFu, c >> 16);
+				PUT((uint32_t)(x < 0 ? x - 1 : x) & ((1u << s) - 1u), s);
+			}
 		}
-		while (run > 15u) {
-			bits(m, acode[0xF0], alen[0xF0]);
-			run -= 16u;
+		if (prev < 63u) {
+			c = ac[0x00];                                             /* EOB */
+			PUT(c & 0xFFFFu, c >> 16);
 		}
-		a = (uint32_t)(v < 0 ? -v : v);
-		s = cat(a);
-		bits(m, acode[(run << 4) | s], alen[(run << 4) | s]);
-		bits(m, (uint32_t)(v < 0 ? v - 1 : v), s);
-		run = 0u;
 	}
-	if (last < 63u)
-		bits(m, acode[0x00], alen[0x00]);                           /* EOB */
+	m->acc = acc;
+	m->nb = nb;
+	m->n = (uint32_t)(o - m->buf);
 	return q[0];
 }
 

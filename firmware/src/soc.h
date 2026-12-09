@@ -185,6 +185,8 @@
 #define REC_IDX_CAP     0x200000u
 #define GAL_VTHUMB_ADDR 0x81400000u  /* RGB565 thumbnails of videos, one 94 x 125 slot per gallery entry (200) */
 #define GAL_VPREV_ADDR  0x81900000u  /* RGB565 first frame of the viewed video, 320 x 428 */
+#define VPLAY_FB0_ADDR  0x81A00000u  /* the video player's two thermal-layer frames, 320 x 427 ARGB each (vplay.c) */
+#define VPLAY_FB1_ADDR  0x81A90000u
 
 #define LCD_W           320u
 #define LCD_H           480u

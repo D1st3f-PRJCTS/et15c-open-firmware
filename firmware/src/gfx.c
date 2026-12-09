@@ -3,7 +3,7 @@
 #include "soc.h"
 #include "mmu.h"
 
-#define MAXC 56
+#define MAXC GFX_MAXC
 #define MAXD 10
 #define MAXR 20
 
@@ -766,4 +766,15 @@ void gfx_flush(void)
 	for (i = 0; i < ncur; i++)
 		prev[i] = cur[i];
 	nprev = ncur;
+}
+
+int gfx_rects(struct rect *out, int max)
+{
+	int i;
+
+	if (nprev > max)
+		return -1;
+	for (i = 0; i < nprev; i++)
+		out[i] = prev[i].r;
+	return nprev;
 }

@@ -35,15 +35,15 @@ Physical buttons, left to right under the screen: **MENU** (AT32 OK 0x04), **MAR
 | **Date / time** | tap: next field / done on the last (sets the clock) | repeat: − (wraps) | repeat: + (wraps) | tap: back = cancel (clock unchanged) | repeat: − / + |
 | **Gallery** | short: open the photo · long: delete it (asks) | repeat: previous | repeat: next | tap: back | repeat: previous / next |
 | **Photo viewer** | short: next palette · long: delete (asks) | repeat: previous photo | repeat: next photo | tap: back to the grid | repeat: previous / next |
-| **Video viewer** (first frame, duration, rate; no playback on the camera) | short: — · long: delete (asks) | repeat: previous entry | repeat: next entry | tap: back to the grid | repeat: previous / next |
+| **Video player** (plays at the recorded rate on the thermal layer; time / duration bar; top pill while paused and 3 s after a key) | short: play / pause (at the end: from the start) · long: delete (asks) | repeat: −5 s | repeat: +5 s | tap: back to the grid | repeat: one frame back / forward (pauses) |
 | **Confirmation** (delete one / all) | tap: yes | — | — | tap: cancel | — |
 | **USB disk session** | — | — | — | tap: leave the session | — |
-| **Diagnostics** | — | — | — | tap: back | — |
+| **Diagnostics** | tap: debug dump of the frame (DBG_<NNNN>.BIN) | — | — | tap: back | — |
 | **Button test** | (shown, no action) | (shown) | (shown) | tap: back (also shown) | (shown) |
-| **Charge screen** (charger start) | — | — | — | — | — |
+| **Charge screen** (charger plugged into a switched-off camera: AT32 reason 0x0108 and no key at all; a Power press with a cable attached starts normally) | tap: screen on | tap: screen on | tap: screen on | tap: screen on | tap: screen on |
 
 Power on every screen: short = screen off / on; held 2 s = switch off (orderly: settings saved first). On the charge screen
-held 2 s = start the camera. Power never auto-repeats and is not part of the soft keys.
+held 2 s = start the camera (the screen is lit fully for 5 s, then dimmed, dark after 60 s; any key lights it again). Power never auto-repeats and is not part of the soft keys.
 
 Back in editors is **cancel** everywhere (like the palette sheet): the value the editor opened with is restored; MENU = done keeps
 the value. Settings toggles (alarm, sound, USB disk) act at once on the list.

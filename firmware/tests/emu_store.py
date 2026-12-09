@@ -342,11 +342,54 @@ def s8():
     assert mask & (1 << 9), hex(mask)                      # the default palette 9
     ramp = struct.unpack("<64H", bytes(d[2040 * 512 + 16 + 9 * 128:2040 * 512 + 16 + 10 * 128]))
     assert len(set(ramp)) > 20 and ramp[0] != ramp[-1], "ramp is flat"
+    # the colours are the screen's (DEFE output): they must follow the mock's real ironbow ramp, bin by bin
+    import math
+    frame = bytes(r.mu.mem_read(0x80560000 + 0x1600, 192 * 256 * 2))
+    plane = [v for v in struct.unpack("<%dH" % (192 * 256), frame) if v]
+    lo, hi = min(plane), max(plane)
+    worst = 0
+    for i in range(4, 60, 5):
+        t = lo + (i + 0.5) * (hi - lo) / 63.0
+        val = max(0.0, min(1.0, (t - 3200) / 6400.0))
+        er = int(255 * max(0.0, min(1.0, 1.8 * val - 0.1)))
+        eg = int(255 * max(0.0, min(1.0, 2.2 * (val - 0.45))))
+        eb = int(255 * max(0.0, min(1.0, (0.5 - abs(val - 0.25)) * 2.2)))
+        c = ramp[i]
+        gr, gg, gb = ((c >> 11) & 31) * 255 // 31, ((c >> 5) & 63) * 255 // 63, (c & 31) * 255 // 31
+        worst = max(worst, abs(gr - er), abs(gg - eg), abs(gb - eb))
+    assert worst <= 40, "learned ramp is not the palette (max channel error %d)" % worst
+    # the byte-order check against the DEFE output finds V Y0 U Y1 (what input format 0x112 configures)
+    lay = struct.unpack("<6I", bytes(r.mu.mem_read(T.sym(r.elf, "cam_layout"), 24)))
+    assert bytes(r.mu.mem_read(cam + lay[4] + 9 * 128, 128)) == struct.pack("<64H", *ramp)
+    yuv_order = struct.unpack("<I", bytes(r.mu.mem_read(cam + lay[5], 4)))[0]
+    errs = struct.unpack("<4I", bytes(r.mu.mem_read(cam + lay[5] + 4, 16)))
+    assert yuv_order == 2 and errs[2] < min(errs[0], errs[1], errs[3]), (yuv_order, errs)
+    # the debug dump (Diagnostics -> MENU) and tools/dbgframe.py: the order configured for the DEFE (0x112) matches its output
+    tap(r, 0)                                              # settings
+    tap(r, 3, ev=4, wait=0.6)                              # SAVE held: diagnostics
+    tap(r, 0, wait=2.0)                                    # MENU: dump
+    f = F.Fat(d)
+    et = f.listdir(f.listdir(2)["ET15C"][1]) if "ET15C" in f.listdir(2) else {}
+    dumps = [k for k in et if k.upper().startswith("DBG_")]
+    assert dumps, sorted(et)
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        path = t + "/DBG.BIN"
+        open(path, "wb").write(f.read_file(et[dumps[0]]))
+        out = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(HERE), "tools", "dbgframe.py"), path, t + "/x"],
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr[-500:]
+        lines = {ln.split(":")[0].strip(): ln for ln in out.stdout.splitlines() if ln.startswith("  ")}
+        derr = {k: float(v.split("output|")[1].split()[0]) for k, v in lines.items()}
+        assert min(derr, key=derr.get) == "VYUY" and derr["VYUY"] < 3.0, out.stdout
+    print("   Diagnostics -> MENU wrote %s; tools/dbgframe.py: %s" % (dumps[0], ", ".join("%s %.1f" % kv for kv in derr.items())))
     # reboot: loaded without learning again
     r2 = new_run("S8b", d)
     r2.run_for(1.0)
     assert r2.probe("learn_mask") & (1 << 9) if "learn_mask" in T.CAM else True
-    print("   palette 9 ramp: %d distinct colours, mask %#x, cached in block 2040" % (len(set(ramp)), mask))
+    print("   palette 9 ramp: %d distinct colours, mask %#x, cached in block 2040; matches the palette within %d / 255 per channel; "
+          "YUV order found against the DEFE output: VYUY (mean errors UYVY/YUYV/VYUY/YVYU x10: %s)" % (len(set(ramp)), mask, worst, list(errs)))
 
 
 def s5():

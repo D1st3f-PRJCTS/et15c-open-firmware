@@ -265,8 +265,20 @@ void lcd_set_brightness(uint32_t pct)
 		pio_set(PORT_A, PIN_LCD_BL);
 		return;
 	}
-	wr(PWM_CTRL, 0x7Fu);
-	wr(PWM_CH0_PERIOD, (799u << 16) | (pct * 8u));
+	{
+		/* the period register only takes a write while its "ready" flag (PWM_CTRL bit 28, Linux pwm-sun4i PWM_RDY) is clear:
+		 * write it before and after enabling the channel, waiting (bounded) for the flag each time - a dropped write leaves
+		 * duty 0 = a dark screen (the suspected cause of the black charge screen at 70 %, device report 2026-12-09) */
+		uint32_t i, per = (799u << 16) | (pct * 8u);
+
+		for (i = 0; i < 20000u && (rd(PWM_CTRL) & (1u << 28)); i++)
+			;
+		wr(PWM_CH0_PERIOD, per);
+		wr(PWM_CTRL, 0x7Fu);
+		for (i = 0; i < 20000u && (rd(PWM_CTRL) & (1u << 28)); i++)
+			;
+		wr(PWM_CH0_PERIOD, per);
+	}
 	pio_cfg(PORT_A, PIN_LCD_BL, 3u);
 }
 

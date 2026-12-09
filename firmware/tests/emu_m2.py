@@ -308,11 +308,12 @@ class XcoreSensorMock:
                 Y = max(16, min(235, int(16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0)))
                 U = max(16, min(240, int(128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)))
                 V = max(16, min(240, int(128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)))
-                # YVYU bytes for pixel pair (x2, x2+1) (the module's byte order: Y V Y U)
-                buf[row + x2 * 2 + 0] = Y
-                buf[row + x2 * 2 + 1] = V
-                buf[row + x2 * 2 + 2] = Y
-                buf[row + x2 * 2 + 3] = U
+                # VYUY bytes for pixel pair (x2, x2+1): the order the DEFE is configured for (input format 0x112 = packed YUV422,
+                # pixel sequence 2 = V0 Y0 U0 Y1, Linux sun4i_frontend / A10 manual), which shows correct colours on the device
+                buf[row + x2 * 2 + 0] = V
+                buf[row + x2 * 2 + 1] = Y
+                buf[row + x2 * 2 + 2] = U
+                buf[row + x2 * 2 + 3] = Y
                 pv = 3200 + int(val * 6400)                    # raw temperature plane follows the picture (palette learning test)
                 struct.pack_into("<HH", buf, 0x1600 + (y * 192 + x2) * 2, pv, pv)
         for off in (0xBF40, 0xBF42, 0xC0C0, 0xC0C2):
@@ -322,8 +323,13 @@ class XcoreSensorMock:
         return bytes(buf)
 
 
-def run_defe_scale(uc, src_yuv_addr, dst_argb_addr, in_w, in_h, out_w, out_h):
-    """Hardware-accurate BT.601 YUV422->ARGB8888 scaler model reading/writing Unicorn RAM."""
+DEFE_SEQ = {0: (0, 1, 2, 3), 1: (1, 0, 3, 2), 2: (2, 1, 0, 3), 3: (3, 0, 1, 2)}      # pixel sequence -> offsets of U, Y0, V, Y1
+
+
+def run_defe_scale(uc, src_yuv_addr, dst_argb_addr, in_w, in_h, out_w, out_h, seq=2):
+    """BT.601 YUV422->ARGB8888 scaler model reading/writing Unicorn RAM; `seq` = the pixel sequence of the input format register
+    (bits 1:0 of DEFE 0x4C: 0 UYVY, 1 YUYV, 2 VYUY, 3 YVYU)"""
+    ou, oy0, ov, oy1 = DEFE_SEQ[seq & 3]
     yuv = bytes(uc.mem_read(src_yuv_addr, in_w * in_h * 2))
     out = bytearray(out_w * out_h * 4)
     for oy in range(out_h):
@@ -333,9 +339,9 @@ def run_defe_scale(uc, src_yuv_addr, dst_argb_addr, in_w, in_h, out_w, out_h):
         for ox in range(out_w):
             ix = min(in_w - 1, (ox * in_w) // out_w)
             pair = (ix & ~1) * 2
-            y_val = yuv[row_off + ix * 2]
-            v_val = yuv[row_off + pair + 1]
-            u_val = yuv[row_off + pair + 3]
+            y_val = yuv[row_off + pair + (oy1 if ix & 1 else oy0)]
+            v_val = yuv[row_off + pair + ov]
+            u_val = yuv[row_off + pair + ou]
             c = y_val - 16
             d = u_val - 128
             e = v_val - 128
@@ -697,7 +703,7 @@ class F1C100sModel:
                 in_h = ((in_sz >> 16) & 0xFFFF) + 1
                 out_w = (out_sz & 0xFFFF) + 1
                 out_h = ((out_sz >> 16) & 0xFFFF) + 1
-                run_defe_scale(uc, src, dst, in_w, in_h, out_w, out_h)
+                run_defe_scale(uc, src, dst, in_w, in_h, out_w, out_h, self.regs.get(0x01E0004C, 0x112) & 3)
                 self.defe_runs += 1
                 self.regs[a] = val & ~0x00010000
                 return
@@ -780,7 +786,7 @@ def composite_debe_2layer(mu, regs):
     assert mode == 0x00000303, f"Expected DEBE_MODE=0x303, got {mode:#x}"
     fb0 = (regs[0x01E60850] >> 3) | ((regs.get(0x01E60860, 0) & 0x7) << 29)
     fb1 = (regs[0x01E60854] >> 3) | ((regs.get(0x01E60864, 0) & 0x7) << 29)
-    assert fb0 in (0x80300000, 0x80390000), f"Bad DEBE_LAY0_FB: {fb0:#x}"
+    assert fb0 in (0x80300000, 0x80390000, 0x81A00000, 0x81A90000), f"Bad DEBE_LAY0_FB: {fb0:#x}"   # camera, video player
     assert fb1 in (0x80420000, 0x804C0000), f"Bad DEBE_LAY1_FB: {fb1:#x}"
 
     therm = bytes(mu.mem_read(fb0, 320 * 427 * 4))

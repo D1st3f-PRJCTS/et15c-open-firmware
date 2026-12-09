@@ -444,6 +444,44 @@ int store_video_open(void *fil, uint32_t num, int tmp, uint32_t mode)
 	return f_open((FIL *)fil, path, (BYTE)mode) == FR_OK ? 0 : -2;
 }
 
+/* the diagnostics dump: 0:/ET15C/DBG_<NNNN>.BIN = the parts one after the other (app_debug_dump); 0 ok */
+int store_debug_save(const uint8_t *const *part, const uint32_t *len, uint32_t nparts, uint32_t *num)
+{
+	FIL f;
+	char path[40];
+	uint32_t n, i, k;
+	UINT bw;
+	FRESULT fr = FR_DENIED;
+
+	if (!mounted || exp_locked)
+		return -1;
+	(void)f_mkdir("0:/ET15C");
+	for (n = 1u; n < 10000u; n++) {
+		static const char pre[] = "0:/ET15C/DBG_";
+
+		for (i = 0; pre[i]; i++)
+			path[i] = pre[i];
+		path[i++] = (char)('0' + n / 1000u); path[i++] = (char)('0' + (n / 100u) % 10u);
+		path[i++] = (char)('0' + (n / 10u) % 10u); path[i++] = (char)('0' + n % 10u);
+		path[i++] = '.'; path[i++] = 'B'; path[i++] = 'I'; path[i++] = 'N'; path[i] = '\0';
+		fr = f_open(&f, path, FA_CREATE_NEW | FA_WRITE);
+		if (fr != FR_EXIST)
+			break;
+	}
+	if (fr != FR_OK)
+		return -2;
+	for (k = 0; k < nparts; k++)
+		if (f_write(&f, part[k], len[k], &bw) != FR_OK || bw != len[k]) {
+			(void)f_close(&f);
+			(void)f_unlink(path);
+			return -3;
+		}
+	if (f_close(&f) != FR_OK)
+		return -4;
+	*num = n;
+	return 0;
+}
+
 void store_video_tmp_remove(uint32_t num)
 {
 	char path[44];
@@ -891,7 +929,7 @@ int store_lut_save(const uint16_t lut[15][64], uint32_t mask)
 		for (i = 0u; i < 64u; i++)
 			d[p * 64u + i] = (mask & (1u << p)) ? lut[p][i] : 0u;
 	lutbuf[0] = LUT_MAGIC;
-	lutbuf[1] = 2u;                                  /* v2: chroma order fixed (v1 ramps had U/V swapped) */
+	lutbuf[1] = 3u;                                  /* v3: colours taken from the DEFE output (v1 / v2 ramps converted the YUV wrongly) */
 	lutbuf[2] = mask & 0x7FFFu;
 	lutbuf[3] = crc32((const uint8_t *)lutbuf + 16u, 15u * 128u);
 	return sd_write(LUT_LBA, 4u, lutbuf) == 0 ? 0 : -2;
@@ -904,7 +942,7 @@ int store_lut_load(uint16_t lut[15][64], uint32_t *mask)
 
 	if (!card || sd_read(LUT_LBA, 4u, lutbuf) != 0)
 		return -1;
-	if (lutbuf[0] != LUT_MAGIC || lutbuf[1] != 2u || lutbuf[3] != crc32((const uint8_t *)lutbuf + 16u, 15u * 128u))
+	if (lutbuf[0] != LUT_MAGIC || lutbuf[1] != 3u || lutbuf[3] != crc32((const uint8_t *)lutbuf + 16u, 15u * 128u))
 		return -2;
 	*mask = lutbuf[2] & 0x7FFFu;
 	for (p = 0u; p < 15u; p++)
